@@ -53,7 +53,6 @@ from tfex_common.telegram import send_alert as send_telegram_alert  # noqa: E402
 from tfex_common.thor import select_dynamic_thor_rate  # noqa: E402
 from tfex_common.thor import to_decimal_rate as _to_decimal_rate  # noqa: E402
 from tfex_common.levels import Level, LevelBook, plan_leg  # noqa: E402
-from tfex_common.report import Report, bullet  # noqa: E402
 from tfex_common.turso import execute_sql as execute_turso_sql  # noqa: E402
 from tfex_common.turso import normalize_url as normalize_turso_url  # noqa: E402
 
@@ -1400,6 +1399,22 @@ def fetch_volatility_time_series(
 # RULE-BASED THAI TRADING PLAYBOOK GENERATOR
 # ==============================================================================
 
+_THAI_MONTHS = (
+    "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+    "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.",
+)
+
+
+def _short_thai_date(iso_date) -> str:
+    """`2026-11-20` -> `20 พ.ย.` — falls back to raw text when unparseable."""
+    text = str(iso_date or "").strip()
+    try:
+        dt = datetime.datetime.strptime(text[:10], "%Y-%m-%d")
+    except ValueError:
+        return text
+    return f"{dt.day} {_THAI_MONTHS[dt.month - 1]}"
+
+
 def generate_thai_trading_playbook(
     trade_date: str,
     as_of_time_bkk: str,
@@ -1576,75 +1591,73 @@ def generate_thai_trading_playbook(
                 f" (Δ{late_session['late_basis_delta']:+.2f})"
             )
 
-    # ---------------------------------------------------------------- measured block
+    # ---------------------------------------------------------------- plain Thai output
     em_text = (f"<code>{lower_1sd:.1f}</code>–<code>{upper_1sd:.1f}</code> (±{expected_move_1d:.1f})"
-               if expected_move_1d is not None else "<i>—</i>")
-    rep = Report(
-        title=f"SET50 · {front_series} · {trade_date}",
-        subtitle=f"ออกรายงาน {as_of_time_bkk} น.",
-        ready_sections=ready,
-        footer='🌐 <b>กราฟ:</b> <a href="https://met37818-stack.github.io/tfex-quant-analytics/">เปิดใน Chrome</a>',
-        icon="",
-        measured_heading=None,
-        show_divider=False,
-    )
+               if expected_move_1d is not None else "<i>ยังไม่พร้อม</i>")
+    lines = [
+        f"🎯 <b>[Quant] แผนเทรด SET50 ({front_series}) · {_short_thai_date(trade_date)} ({as_of_time_bkk} น.)</b>",
+        "",
+        f"• <b>ราคาอ้างอิง:</b> <code>{futures_ref:.1f}</code> · ATM IV {iv_cell} · กรอบ 1-SD {em_text}",
+    ]
 
-    rep.add_measured(f"📏 Fut <b>{futures_ref:.1f}</b> · ATM IV {iv_cell} · 1-SD {em_text}")
     book = LevelBook(
         res2=Level(res_2, res_2_oi), res1=Level(res_1, res_1_oi),
         sup1=Level(sup_1, sup_1_oi), sup2=Level(sup_2, sup_2_oi),
         put_wall=put_wall, call_wall=call_wall, max_pain=max_pain,
     )
-    ladder = book.ladder_line()
+    lines.append(f"• <b>แนวรับ-ต้าน:</b> {book.ladder_line()}")
     if book.walls_line():
-        ladder += " · " + book.walls_line()
-    rep.add_measured(f"📏 {ladder}")
+        lines.append(f"• <b>จุด Options:</b> {book.walls_line()}")
+
     flow_measured = (
         f"ต่างชาติ <b>{foreign_net:+,}</b> · กองทุน <b>{inst_net:+,}</b> · "
         f"รายย่อย <b>{local_net:+,}</b>"
     )
     if total_oi:
-        flow_measured += f" · OI {total_oi:,} (Δ {oi_note})"
-    rep.add_measured(f"📏 {flow_measured}")
+        flow_measured += f" · OI {total_oi:,} ({oi_note})"
+    lines.append(f"• <b>ยอดซื้อขาย:</b> {flow_measured}")
+
     for extra in (rv_line, profile_line, late_line):
         if extra:
-            rep.add_measured("📏 " + extra.strip().lstrip("•").strip())
+            lines.append(f"• {extra.strip().lstrip('•').strip()}")
 
-    # ---------------------------------------------------------------- inferred block
     gamma_cell = {
-        "negative": f"⚡ Negative Gamma — ใต้ Gamma Flip <code>{gamma_flip_val:.1f}</code>",
-        "positive": f"🛡️ Positive Gamma — เหนือ Gamma Flip <code>{gamma_flip_val:.1f}</code>",
-        "unknown": "❔ ไม่ทราบโซน Gamma (ไม่พบจุด Flip ในกรอบที่ประเมิน) — งดใช้ gamma เป็นเหตุผล",
+        "negative": f"⚡ Negative Gamma — ใต้ Gamma Flip <code>{gamma_flip_val:.1f}</code> <i>(ดีลเลอร์ hedge ตามเทรนด์)</i>",
+        "positive": f"🛡️ Positive Gamma — เหนือ Gamma Flip <code>{gamma_flip_val:.1f}</code> <i>(ดีลเลอร์ช่วยซับแรงเหวี่ยง)</i>",
+        "unknown": "❔ ไม่ทราบโซน Gamma (ไม่พบจุดตัด GEX) — งดใช้ gamma เป็นเหตุผล",
     }[gamma_mode]
 
-    rep.add_inferred(bullet(f"<b>Flow:</b> {flow_emoji} {flow_regime} — <i>{flow_kind_text(flow_kind)}</i>"))
-    rep.add_inferred(bullet(
-        f"<b>Dealer Gamma:</b> {gamma_cell} <i>(สมมติ: ดีลเลอร์ short OI ลูกค้า)</i>"
-    ))
+    lines.append("")
+    lines.append(f"• <b>Flow:</b> {flow_emoji} {flow_regime} — <i>{flow_kind_text(flow_kind)}</i>")
+    lines.append(f"• <b>โซน Gamma:</b> {gamma_cell}")
 
-    # ---------------------------------------------------------------- plan
-    rep.plan_heading = "🎯 <b>แผน (ทำเฉพาะเมื่อเงื่อนไขเกิด)</b>"
-    rep.add_plan(bullet(plan_leg(
+    lines.append("")
+    lines.append("📌 <b>แผนเทรด (ทำเฉพาะเมื่อเงื่อนไขเกิด)</b>")
+    lines.append("  • " + plan_leg(
         "long", long_entry_lo, long_entry_hi, sl_long, long_targets,
         style=long_style, emoji="🟢", entry_digits=1, stop_digits=0,
-    )))
-    rep.add_plan(bullet(plan_leg(
+    ))
+    lines.append("  • " + plan_leg(
         "short", short_entry_lo, short_entry_hi, sl_short, short_targets,
         style=short_style, emoji="🔴", entry_digits=1, stop_digits=0,
-    )))
-    rep.add_plan(bullet(f"💡 <b>โหมด:</b> {central}"))
-    rep.add_plan(bullet(f"⛔ <b>ไม่เทรดเมื่อ:</b> {no_trade}"))
+    ))
+    lines.append(f"  • 💡 <b>โหมด:</b> {central}")
+    lines.append(f"  • ⛔ <b>ไม่เทรดเมื่อ:</b> {no_trade}")
 
-    for item in pending:
-        rep.add_pending(item)
-
+    watch = []
     if gamma_mode != "unknown":
-        rep.add_watch(f"ปิด{'เหนือ' if gamma_mode == 'negative' else 'ใต้'} <code>{gamma_flip_val:.1f}</code> (gamma เปลี่ยนโซน)")
+        watch.append(f"ปิด{'เหนือ' if gamma_mode == 'negative' else 'ใต้'} <code>{gamma_flip_val:.1f}</code> (gamma เปลี่ยนโซน)")
     if total_oi and oi_share is not None:
-        rep.add_watch(f"OI เปลี่ยนเกิน {FLOW_NEUTRAL_OI_PCT * 100:.1f}% ของ OI (วันนี้ {oi_share:.3f}%)")
-    rep.add_watch(f"หลุด <code>{sup_2:.0f}</code> หรือทะลุ <code>{res_2:.0f}</code> (กรอบเดิมพัง)")
+        watch.append(f"OI เปลี่ยนเกิน {FLOW_NEUTRAL_OI_PCT * 100:.1f}% ของ OI (วันนี้ {oi_share:.3f}%)")
+    watch.append(f"หลุด <code>{sup_2:.0f}</code> หรือทะลุ <code>{res_2:.0f}</code> (กรอบเดิมพัง)")
+    lines.append("")
+    lines.append(f"👀 <b>จุดเปลี่ยนมุมมอง:</b> {' · '.join(watch)}")
 
-    return rep.build_telegram()
+    if pending:
+        lines.append(f"⏳ <b>ยังไม่พร้อม:</b> {' · '.join(pending)}")
+
+    lines.append('🌐 <b>กราฟละเอียด:</b> <a href="https://met37818-stack.github.io/tfex-quant-analytics/">เปิด Dashboard</a>')
+    return "\n".join(lines)
 
 
 def flow_kind_text(kind: str) -> str:
