@@ -115,9 +115,9 @@ class TestUnknownGammaIsItsOwnState(unittest.TestCase):
 
 class TestThinDataIsNotPrinted(unittest.TestCase):
     def test_one_day_volume_profile_is_not_published(self):
-        msg = _playbook()
+        msg = _playbook(volume_profile={"poc": 995, "vah": 1003, "val": 994, "valid_days": 1, "warmup_days": 4})
         self.assertNotIn("POC", msg)
-        self.assertIn("Volume Profile (1/20 วัน", msg)
+        self.assertIn("Volume Profile (ครบ 1/20 วัน · ดิบ 4 วัน, ต้อง ≥5)", msg)
 
     def test_missing_late_session_does_not_print_zeros(self):
         msg = _playbook()

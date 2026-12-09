@@ -1644,9 +1644,12 @@ def generate_thai_trading_playbook(
     profile_line = None
     if volume_profile:
         valid_days = volume_profile.get("valid_days", 0)
+        warmup_days = volume_profile.get("warmup_days", valid_days)
         poc, vah, val = volume_profile.get("poc"), volume_profile.get("vah"), volume_profile.get("val")
         if poc is None or vah is None or val is None or valid_days < VOLUME_PROFILE_MIN_DAYS:
-            pending.append(f"Volume Profile ({valid_days}/20 วัน, ต้องการ ≥{VOLUME_PROFILE_MIN_DAYS})")
+            pending.append(
+                f"Volume Profile (ครบ {valid_days}/20 วัน · ดิบ {warmup_days} วัน, ต้อง ≥{VOLUME_PROFILE_MIN_DAYS})"
+            )
         else:
             profile_line = (
                 f"  • Volume Profile {valid_days} วัน: POC <code>{poc:.0f}</code> | "
