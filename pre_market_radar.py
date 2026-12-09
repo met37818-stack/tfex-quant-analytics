@@ -52,7 +52,7 @@ from tfex_common.constants import (  # noqa: E402
 from tfex_common.telegram import send_alert as send_telegram_alert  # noqa: E402
 from tfex_common.thor import select_dynamic_thor_rate  # noqa: E402
 from tfex_common.levels import Level, LevelBook, plan_leg  # noqa: E402
-from tfex_common.report import TELEGRAM_LIMIT, TRUNCATION_NOTICE  # noqa: E402
+from tfex_common.report import TELEGRAM_LIMIT, TRUNCATION_NOTICE, rr  # noqa: E402
 from tfex_common.turso import execute_sql as execute_turso_sql  # noqa: E402
 from tfex_common.turso import normalize_url as normalize_turso_url  # noqa: E402
 
@@ -1477,6 +1477,21 @@ def _short_thai_date(iso_date) -> str:
     return f"{dt.day} {_THAI_MONTHS[dt.month - 1]}"
 
 
+def _has_low_rr(side: str, entry_lo: float, entry_hi: float, stop: float, targets: list[float]) -> bool:
+    """Return True if any target in a trade leg has R:R < 1.0."""
+    is_long = side.strip().lower() == "long"
+    entry_ref = max(entry_lo, entry_hi) if is_long else min(entry_lo, entry_hi)
+    for t in targets:
+        ratio_str = rr(target=t, entry=entry_ref, stop=stop)
+        if ratio_str.startswith("1:"):
+            try:
+                if float(ratio_str.split(":", 1)[1]) < 1.0:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
 def generate_thai_trading_playbook(
     trade_date: str,
     as_of_time_bkk: str,
@@ -1508,6 +1523,7 @@ def generate_thai_trading_playbook(
     late_session: dict = None,
     greeks_edge: dict = None,
     total_oi: int = None,
+    total_oi_prev: int = None,
 ) -> str:
     """
     Renders the daily Thai playbook.
@@ -1559,9 +1575,12 @@ def generate_thai_trading_playbook(
     else:
         flow_kind = "neutral"
 
-    oi_share = (abs(delta_oi) / total_oi * 100.0) if total_oi else None
+    oi_base = total_oi_prev if (total_oi_prev and total_oi_prev > 0) else total_oi
+    oi_share = (abs(delta_oi) / oi_base * 100.0) if oi_base else None
+    oi_threshold_pct = FLOW_NEUTRAL_OI_PCT * 100.0
+    oi_confirmed = oi_share is not None and oi_share >= oi_threshold_pct
     oi_note = f"{delta_oi:+,} สัญญา" + (f" = {oi_share:.3f}% ของ OI" if oi_share is not None else "")
-    if flow_kind == "neutral" and oi_share is not None and oi_share < FLOW_NEUTRAL_OI_PCT * 100.0:
+    if flow_kind == "neutral" and oi_share is not None and oi_share < oi_threshold_pct:
         pending.append("ทิศทาง flow (OI เปลี่ยนระดับ noise)")
 
     # ---------------------------------------------------------------- plan skeleton
@@ -1587,10 +1606,12 @@ def generate_thai_trading_playbook(
             breaks.append(f"ใต้ <code>{lower_1sd:.1f}</code>")
         break_text = (" (" + " / ".join(breaks) + ")") if breaks else ""
         central = (
-            f"Negative Gamma: ใต้จุด Flip ดีลเลอร์ต้อง hedge ตามเทรนด์ → "
-            f"เล่นตามทิศที่เบรก{break_text} ไม่ดักสวนในกรอบ (ถ้าจะดัก ให้ลดไซส์ครึ่ง)"
+            f"Negative Gamma: ใต้จุด Flip ดีลเลอร์ hedge ตามเทรนด์ → "
+            f"หลัก: เล่นตามทิศที่เบรก{break_text} | "
+            f"รอง: แผนดักรับ/ขายด้านบนเป็นตัวเลือกสวนกรอบ (จำกัดครึ่งไซส์ เฉพาะเมื่อมีสัญญาณกลับตัว)"
         )
-        no_trade = f"ไม่เทรดถ้าราคาแกว่งระหว่าง {sup_1:.0f}–{res_1:.0f} แคบกว่าครึ่งของ 1-SD"
+        sd_note = f" ({0.5 * expected_move_1d:.1f} จุด)" if expected_move_1d is not None else ""
+        no_trade = f"ไม่เทรดถ้าระยะแกว่งระหว่างวันในโซน {sup_1:.0f}–{res_1:.0f} แคบกว่า 0.5×1-SD{sd_note}"
         long_style, short_style = "ดักรับ (ครึ่งไซส์)", "ดักขาย (ครึ่งไซส์)"
     elif gamma_mode == "positive":
         central = (
@@ -1666,7 +1687,7 @@ def generate_thai_trading_playbook(
         f"รายย่อย <b>{local_net:+,}</b>"
     )
     if total_oi:
-        flow_measured += f" · OI {total_oi:,} ({oi_note})"
+        flow_measured += f" · OI รวมทุกซีรีส์ {total_oi:,} ({oi_note})"
     lines.append(f"• <b>ยอดซื้อขาย:</b> {flow_measured}")
 
     for extra in (rv_line, profile_line, late_line):
@@ -1680,27 +1701,35 @@ def generate_thai_trading_playbook(
     }[gamma_mode]
 
     lines.append("")
-    lines.append(f"• <b>Flow:</b> {flow_emoji} {flow_regime} — <i>{flow_kind_text(flow_kind)}</i>")
+    lines.append(f"• <b>Flow:</b> {flow_emoji} {flow_regime} — <i>{flow_kind_text(flow_kind, oi_confirmed=oi_confirmed)}</i>")
     lines.append(f"• <b>โซน Gamma:</b> {gamma_cell}")
 
     lines.append("")
     lines.append("📌 <b>แผนเทรด (ทำเฉพาะเมื่อเงื่อนไขเกิด)</b>")
-    lines.append("  • " + plan_leg(
+    long_leg = plan_leg(
         "long", long_entry_lo, long_entry_hi, sl_long, long_targets,
         style=long_style, emoji="🟢", entry_digits=1, stop_digits=0,
-    ))
-    lines.append("  • " + plan_leg(
+    )
+    if _has_low_rr("long", long_entry_lo, long_entry_hi, sl_long, long_targets):
+        long_leg += " ⚠️ R:R ต่ำกว่า 1:1"
+    lines.append("  • " + long_leg)
+
+    short_leg = plan_leg(
         "short", short_entry_lo, short_entry_hi, sl_short, short_targets,
         style=short_style, emoji="🔴", entry_digits=1, stop_digits=0,
-    ))
+    )
+    if _has_low_rr("short", short_entry_lo, short_entry_hi, sl_short, short_targets):
+        short_leg += " ⚠️ R:R ต่ำกว่า 1:1"
+    lines.append("  • " + short_leg)
+
     lines.append(f"  • 💡 <b>โหมด:</b> {central}")
     lines.append(f"  • ⛔ <b>ไม่เทรดเมื่อ:</b> {no_trade}")
 
     watch = []
     if gamma_mode != "unknown":
         watch.append(f"ปิด{'เหนือ' if gamma_mode == 'negative' else 'ใต้'} <code>{gamma_flip_val:.1f}</code> (gamma เปลี่ยนโซน)")
-    if total_oi and oi_share is not None:
-        watch.append(f"OI เปลี่ยนเกิน {FLOW_NEUTRAL_OI_PCT * 100:.1f}% ของ OI (วันนี้ {oi_share:.3f}%)")
+    if oi_base and oi_share is not None and not oi_confirmed:
+        watch.append(f"OI เปลี่ยนเกิน {oi_threshold_pct:.1f}% ของ OI (วันนี้ {oi_share:.3f}%)")
     watch.append(f"หลุด <code>{sup_2:.0f}</code> หรือทะลุ <code>{res_2:.0f}</code> (กรอบเดิมพัง)")
     lines.append("")
     lines.append(f"👀 <b>จุดเปลี่ยนมุมมอง:</b> {' · '.join(watch)}")
@@ -1716,7 +1745,9 @@ def generate_thai_trading_playbook(
     return msg
 
 
-def flow_kind_text(kind: str) -> str:
+def flow_kind_text(kind: str, oi_confirmed: bool = False) -> str:
+    if kind == "trend" and oi_confirmed:
+        return "เปิดสถานะใหม่ตามทิศ — ยืนยันด้วย OI เปลี่ยนเกินเกณฑ์แล้ว"
     return {
         "trend": "เปิดสถานะใหม่ตามทิศ — ใช้ได้เฉพาะเมื่อ OI เปลี่ยนเกินเกณฑ์",
         "reduce": "ปิดสถานะเดิม — สัญญาณอ่อนกว่าเปิดใหม่ ใช้ประกอบเท่านั้น",
@@ -2648,7 +2679,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         delta_oi = tot_oi_0 - tot_oi_prev
         tot_vol_0 = 0
 
-    flow_regime, flow_emoji, flow_desc = decompose_smart_money(foreign_net, delta_oi, tot_oi_0)
+    oi_base = tot_oi_prev if (tot_oi_prev and tot_oi_prev > 0) else tot_oi_0
+    flow_regime, flow_emoji, flow_desc = decompose_smart_money(foreign_net, delta_oi, oi_base)
     print(f"[FLOW] Foreign Net Flow : {foreign_net:+,} contracts")
     print(f"[FLOW] Total Futures OI : {tot_oi_0:,} (Change: {delta_oi:+,} contracts)")
     print(f"[FLOW] Smart Money State: {flow_emoji} {flow_regime} ({flow_desc})")
@@ -2853,6 +2885,7 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         late_session=late_session,
         greeks_edge=greeks_edge,
         total_oi=tot_oi_0,
+        total_oi_prev=tot_oi_prev,
     )
 
     # 10. Dispatch to Telegram (before DB log commit so failed alerts are retried)

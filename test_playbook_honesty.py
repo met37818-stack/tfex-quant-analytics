@@ -173,5 +173,88 @@ class TestCompactLayout(unittest.TestCase):
         self.assertLessEqual(_playbook().count("ปิดสถานะเดิม"), 1)
 
 
+class TestTelegramAuditFixes(unittest.TestCase):
+    def test_oi_uses_prev_oi_denominator_and_all_series_label(self):
+        regime, emoji, _ = pmr.decompose_smart_money(5000, 30493, 608366)
+        msg = _playbook(
+            delta_oi=30493,
+            total_oi=638859,
+            total_oi_prev=608366,
+            flow_regime=regime,
+            flow_emoji=emoji,
+        )
+        self.assertIn("OI รวมทุกซีรีส์ 638,859 (+30,493 สัญญา = 5.012% ของ OI)", msg)
+        self.assertNotIn("4.773%", msg)
+
+    def test_oi_falls_back_to_current_oi_when_prev_unavailable(self):
+        regime, emoji, _ = pmr.decompose_smart_money(5000, 30493, 638859)
+        msg = _playbook(
+            delta_oi=30493,
+            total_oi=638859,
+            total_oi_prev=None,
+            flow_regime=regime,
+            flow_emoji=emoji,
+        )
+        self.assertIn("OI รวมทุกซีรีส์ 638,859 (+30,493 สัญญา = 4.773% ของ OI)", msg)
+
+    def test_low_rr_leg_is_flagged_with_warning(self):
+        # Long: entry_hi=1000.0, stop=980, target=1010 -> R:R 1:0.5 (< 1.0)
+        # Short: entry_lo=1007.6, stop=1013, targets=[1000.0, 993.6] -> R:R 1:1.4, 1:2.6 (>= 1.0)
+        msg = _playbook(
+            futures_ref=1000.6,
+            expected_move_1d=7.0,
+            upper_1sd=1007.6,
+            lower_1sd=993.6,
+            tactical_levels={"res_1": 1010, "res_1_oi": 1000, "res_2": 1020, "res_2_oi": 1000,
+                             "sup_1": 1000, "sup_1_oi": 1000, "sup_2": 980, "sup_2_oi": 1000},
+            max_pain=1010,
+            foreign_footprint={"cost_basis": 1005.0},
+        )
+        long_line = [ln for ln in msg.splitlines() if "Long</b> |" in ln][0]
+        short_line = [ln for ln in msg.splitlines() if "Short</b> |" in ln][0]
+        self.assertIn("R:R 1:0.5", long_line)
+        self.assertIn("⚠️ R:R ต่ำกว่า 1:1", long_line)
+        self.assertNotIn("⚠️ R:R ต่ำกว่า 1:1", short_line)
+
+    def test_no_trade_condition_includes_half_sd_numeric_value(self):
+        msg = _playbook(
+            futures_ref=1000.6,
+            expected_move_1d=7.0,
+            upper_1sd=1007.6,
+            lower_1sd=993.6,
+            tactical_levels={"res_1": 1010, "res_1_oi": 1000, "res_2": 1020, "res_2_oi": 1000,
+                             "sup_1": 1000, "sup_1_oi": 1000, "sup_2": 980, "sup_2_oi": 1000},
+        )
+        no_trade_line = [ln for ln in msg.splitlines() if "ไม่เทรดเมื่อ" in ln][0]
+        self.assertIn("1000–1010", no_trade_line)
+        self.assertIn("0.5×1-SD (3.5 จุด)", no_trade_line)
+
+    def test_confirmed_oi_resolves_flow_and_watchlist_contradiction(self):
+        regime, emoji, _ = pmr.decompose_smart_money(5000, 30493, 608366)
+        msg = _playbook(
+            delta_oi=30493,
+            total_oi=638859,
+            total_oi_prev=608366,
+            flow_regime=regime,
+            flow_emoji=emoji,
+        )
+        flow_line = [ln for ln in msg.splitlines() if "<b>Flow:</b>" in ln][0]
+        watch_line = [ln for ln in msg.splitlines() if "จุดเปลี่ยนมุมมอง" in ln][0]
+        self.assertIn("ยืนยันด้วย OI เปลี่ยนเกินเกณฑ์แล้ว", flow_line)
+        self.assertNotIn("ใช้ได้เฉพาะเมื่อ OI เปลี่ยนเกินเกณฑ์", flow_line)
+        self.assertNotIn("OI เปลี่ยนเกิน", watch_line)
+
+    def test_unconfirmed_oi_keeps_watchlist_trigger(self):
+        msg = _playbook()
+        watch_line = [ln for ln in msg.splitlines() if "จุดเปลี่ยนมุมมอง" in ln][0]
+        self.assertIn("OI เปลี่ยนเกิน 0.5% ของ OI (วันนี้ 0.001%)", watch_line)
+
+    def test_negative_gamma_mode_clarifies_primary_breakout_and_secondary_fade(self):
+        msg = _playbook()
+        mode_line = [ln for ln in msg.splitlines() if "โหมด" in ln][0]
+        self.assertIn("หลัก: เล่นตามทิศที่เบรก", mode_line)
+        self.assertIn("รอง: แผนดักรับ/ขายด้านบนเป็นตัวเลือกสวนกรอบ (จำกัดครึ่งไซส์", mode_line)
+
+
 if __name__ == "__main__":
     unittest.main()
