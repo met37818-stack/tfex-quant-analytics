@@ -51,8 +51,8 @@ from tfex_common.constants import (  # noqa: E402
 )
 from tfex_common.telegram import send_alert as send_telegram_alert  # noqa: E402
 from tfex_common.thor import select_dynamic_thor_rate  # noqa: E402
-from tfex_common.thor import to_decimal_rate as _to_decimal_rate  # noqa: E402
 from tfex_common.levels import Level, LevelBook, plan_leg  # noqa: E402
+from tfex_common.report import TELEGRAM_LIMIT, TRUNCATION_NOTICE  # noqa: E402
 from tfex_common.turso import execute_sql as execute_turso_sql  # noqa: E402
 from tfex_common.turso import normalize_url as normalize_turso_url  # noqa: E402
 
@@ -230,8 +230,9 @@ def analyze_options_greeks_edge(
         """
         try:
             _, rows = execute_turso_sql(pipeline_url, auth_token, sql, [trade_date, underlying, front_series])
+            skipped_greeks_rows = 0
             for r in rows:
-                if r[3] is not None and r[4] is not None:
+                if all(r[idx] is not None for idx in range(2, 10)):
                     greeks_records.append({
                         "symbol": str(r[0]),
                         "option_type": str(r[1]).upper(),
@@ -245,8 +246,12 @@ def analyze_options_greeks_edge(
                         "charm": float(r[9]),
                         "oi": int(r[10]) if r[10] else 0
                     })
+                else:
+                    skipped_greeks_rows += 1
+            if skipped_greeks_rows:
+                print(f"[GREEKS EDGE] Warning: skipped {skipped_greeks_rows} incomplete eod_options_greeks rows with NULL fields.")
         except Exception as e:
-            print(f"[GREEKS EDGE] Note checking eod_options_greeks: {e}")
+            print(f"[GREEKS EDGE] Warning: failed checking eod_options_greeks: {e}")
 
     # Fallback to computing on-the-fly from front_opts_df (for test mode or if table not yet populated)
     if not greeks_records and front_opts_df is not None and not front_opts_df.empty:
@@ -566,24 +571,25 @@ def analyze_foreign_footprint(
         # Fallback if front series was not active on older dates in lookback
         if len(px_dict) < len(rows_inv):
             sql_fb = """
-            SELECT trade_date, settlement_price 
+            SELECT trade_date, settlement_price, oi 
             FROM eod_futures_series 
-            WHERE trade_date <= ? 
-            GROUP BY trade_date 
-            ORDER BY trade_date DESC 
+            WHERE trade_date <= ? AND settlement_price IS NOT NULL 
+            ORDER BY trade_date DESC, oi DESC 
             LIMIT ?;
             """
-            _, rows_fb = execute_turso_sql(pipeline_url, auth_token, sql_fb, [target_date, lookback_days])
+            _, rows_fb = execute_turso_sql(pipeline_url, auth_token, sql_fb, [target_date, lookback_days * 10])
             for r in rows_fb:
                 if r[0] not in px_dict and r[1] is not None:
                     px_dict[r[0]] = float(r[1])
 
-        # Align chronological order (oldest to newest)
+        # Align chronological order (oldest to newest), skipping dates with no settlement price
         records = []
         for r in sorted(rows_inv, key=lambda x: x[0]):
             dt = r[0]
+            if dt not in px_dict:
+                continue
             f_net = int(r[1] or 0)
-            px = px_dict.get(dt, futures_ref)
+            px = px_dict[dt]
             records.append({"date": dt, "trade_date": dt, "foreign_net": f_net, "settlement_price": px})
 
         if not records:
@@ -678,7 +684,7 @@ def analyze_foreign_footprint(
                 divergence_text = f"⚠️ Bearish (ราคาขึ้น {price_diff:+.1f} แต่ฝรั่งขาย {flow_sum_5d:+,})"
             elif price_diff <= -3.0 and flow_sum_5d >= 5000:
                 divergence_text = f"💡 Bullish (ราคาย่อ {price_diff:+.1f} แต่ฝรั่งซื้อ {flow_sum_5d:+,})"
-            elif (price_diff >= 0 and flow_sum_5d >= 0) or (price_diff <= 0 and flow_sum_5d <= 0):
+            elif (price_diff > 0 and flow_sum_5d > 0) or (price_diff < 0 and flow_sum_5d < 0):
                 divergence_text = "สอดคล้องกับราคา (Confluent)"
             else:
                 divergence_text = "ไม่มี Divergence เด่นชัด (Neutral)"
@@ -700,16 +706,17 @@ def analyze_foreign_footprint(
     except Exception as e:
         print(f"[FOOTPRINT] Warning: analyze_foreign_footprint failed: {e}")
         return {
-            "cum_foreign_net": 0,
-            "cost_basis": futures_ref,
-            "pnl_pts": 0.0,
-            "pnl_status": "Error",
-            "z_score": 0.0,
+            "cum_foreign_net": None,
+            "cost_basis": None,
+            "pnl_pts": None,
+            "pnl_status": "Unavailable (Error)",
+            "z_score": None,
             "z_desc": "เกิดข้อผิดพลาดในการดึงข้อมูล",
             "is_outlier": False,
             "divergence_text": "N/A",
             "history_days": 0,
-            "series_data": []
+            "series_data": [],
+            "error": str(e)
         }
 
 def analyze_options_footprint(
@@ -872,21 +879,73 @@ def analyze_options_footprint(
     except Exception as e:
         print(f"[OPTIONS_FOOTPRINT] Warning: analyze_options_footprint failed: {e}")
         return {
-            "foreign_call_net": 0,
-            "foreign_put_net": 0,
+            "foreign_call_net": None,
+            "foreign_put_net": None,
             "top_call_strike": None,
             "top_call_doi": 0,
             "top_call_div": None,
-            "call_intent": "ไม่มีการเปลี่ยนแปลง OI ที่มีนัยสำคัญ",
+            "call_intent": "ไม่สามารถวิเคราะห์ได้ (เกิดข้อผิดพลาดในการดึงข้อมูล)",
             "top_put_strike": None,
             "top_put_doi": 0,
             "top_put_div": None,
-            "put_intent": "ไม่มีการเปลี่ยนแปลง OI ที่มีนัยสำคัญ"
+            "put_intent": "ไม่สามารถวิเคราะห์ได้ (เกิดข้อผิดพลาดในการดึงข้อมูล)",
+            "error": str(e)
         }
 
 # ==============================================================================
 # INTRADAY WARM-UP ANALYTICS (REALIZED VOLATILITY, VOLUME PROFILE, LATE SESSION)
 # ==============================================================================
+
+def _parse_bkk_timestamp(ts_val: Any) -> Optional[datetime.datetime]:
+    """Parses ISO/space/UTC/naive timestamp strings into a BKK_TZ-aware datetime."""
+    if ts_val is None:
+        return None
+    ts_str = str(ts_val).strip()
+    if not ts_str:
+        return None
+    if ts_str.endswith("Z"):
+        ts_str = ts_str[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(ts_str)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                dt = datetime.datetime.strptime(ts_str[:19], fmt)
+                break
+            except ValueError:
+                dt = None
+        if dt is None:
+            return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(BKK_TZ)
+    if hasattr(BKK_TZ, "localize"):
+        return BKK_TZ.localize(dt)
+    return dt.replace(tzinfo=BKK_TZ)
+
+
+def _extract_observed_1min_buckets(raw_rows: List[Any], trade_date: str) -> Dict[str, float]:
+    """Maps observed last price to TFEX 1-minute buckets (clamping 12:30/16:55 close snapshots)."""
+    observed_by_minute: Dict[str, float] = {}
+    if not raw_rows:
+        return observed_by_minute
+    for r in raw_rows:
+        px = float(r[1]) if (r[1] is not None and float(r[1]) > 0) else None
+        if px is None:
+            continue
+        dt_bkk = _parse_bkk_timestamp(r[0])
+        if dt_bkk is not None:
+            m_k = dt_bkk.strftime("%Y-%m-%d %H:%M:00")
+        else:
+            ts_str = str(r[0])
+            m_k = ts_str[:16] + ":00" if len(ts_str) >= 16 else ts_str
+        # Clamp session close snapshots (12:30 -> 12:29, 16:55 -> 16:54) to bar grid
+        if m_k == f"{trade_date} 12:30:00":
+            m_k = f"{trade_date} 12:29:00"
+        elif m_k == f"{trade_date} 16:55:00":
+            m_k = f"{trade_date} 16:54:00"
+        observed_by_minute[m_k] = px
+    return observed_by_minute
+
 
 def resample_cdc_to_1min_prices(raw_rows: List[Any], trade_date: str) -> List[float]:
     """
@@ -894,23 +953,7 @@ def resample_cdc_to_1min_prices(raw_rows: List[Any], trade_date: str) -> List[fl
     Generates standard 355-minute TFEX trading grid (09:45-12:30, 13:45-16:55)
     to prevent Realized Volatility (RV) distortion from irregular event capture.
     """
-    if not raw_rows:
-        return []
-
-    # Map observed last price to minute buckets (last tick of that minute)
-    observed_by_minute: Dict[str, float] = {}
-    for r in raw_rows:
-        ts_str = str(r[0])
-        px = float(r[1]) if (r[1] is not None and float(r[1]) > 0) else None
-        if px is not None:
-            m_k = ts_str[:16] + ":00" if len(ts_str) >= 16 else ts_str
-            # Clamp session close snapshots (12:30 -> 12:29, 16:55 -> 16:54) to bar grid
-            if m_k == f"{trade_date} 12:30:00":
-                m_k = f"{trade_date} 12:29:00"
-            elif m_k == f"{trade_date} 16:55:00":
-                m_k = f"{trade_date} 16:54:00"
-            observed_by_minute[m_k] = px
-
+    observed_by_minute = _extract_observed_1min_buckets(raw_rows, trade_date)
     if not observed_by_minute:
         return []
 
@@ -981,9 +1024,8 @@ def compute_intraday_rv(
         ORDER BY captured_at_bkk ASC;
         """
         _, rows_fut = execute_turso_sql(pipeline_url, auth_token, sql_fut, [front_series, f"{trade_date}%"])
-        prices = resample_cdc_to_1min_prices(rows_fut, trade_date)
-
-        bar_count = len(prices)
+        observed_buckets = _extract_observed_1min_buckets(rows_fut, trade_date)
+        bar_count = len(observed_buckets)
         if bar_count < 10:
             return {
                 "rv_annualized": None,
@@ -1006,57 +1048,21 @@ def compute_intraday_rv(
 
         # Close-to-Close RV incorporating Overnight Gap: ln(O_t / C_t_minus_1)^2
         overnight_var = 0.0
-        try:
-            sql_prev = """
-            SELECT last FROM futures_snapshots 
-            WHERE symbol = ? AND captured_at_bkk < ? AND last IS NOT NULL AND last > 0 
-            ORDER BY captured_at_bkk DESC LIMIT 1;
-            """
-            _, rows_prev = execute_turso_sql(pipeline_url, auth_token, sql_prev, [front_series, f"{trade_date} 09:00:00"])
-            if rows_prev and rows_prev[0][0] is not None and float(rows_prev[0][0]) > 0:
-                prev_close = float(rows_prev[0][0])
-                if prices_5m and prices_5m[0] > 0 and prev_close > 0:
-                    r_overnight = math.log(prices_5m[0] / prev_close)
-                    overnight_var = r_overnight * r_overnight
-        except Exception as e:
-            print(f"[RV] Note fetching prev close for overnight gap: {e}")
+        min_prev_ts = f"{(datetime.date.fromisoformat(trade_date) - datetime.timedelta(days=7)).isoformat()} 00:00:00"
+        sql_prev = """
+        SELECT last FROM futures_snapshots 
+        WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? AND last IS NOT NULL AND last > 0 
+        ORDER BY captured_at_bkk DESC LIMIT 1;
+        """
+        _, rows_prev = execute_turso_sql(pipeline_url, auth_token, sql_prev, [front_series, min_prev_ts, f"{trade_date} 09:00:00"])
+        if rows_prev and rows_prev[0][0] is not None and float(rows_prev[0][0]) > 0:
+            prev_close = float(rows_prev[0][0])
+            if prices_5m and prices_5m[0] > 0 and prev_close > 0:
+                r_overnight = math.log(prices_5m[0] / prev_close)
+                overnight_var = r_overnight * r_overnight
 
         total_daily_var = overnight_var + intraday_var
         rv_annualized = math.sqrt(252.0 * total_daily_var)
-
-        # 2. Persist / UPSERT to daily_realized_vol
-        upsert_sql = """
-        INSERT INTO daily_realized_vol (trade_date, rv_annualized, bar_count, updated_at_bkk)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(trade_date) DO UPDATE SET
-            rv_annualized = excluded.rv_annualized,
-            bar_count = excluded.bar_count,
-            updated_at_bkk = excluded.updated_at_bkk;
-        """
-        execute_turso_sql(pipeline_url, auth_token, upsert_sql, [trade_date, rv_annualized, bar_count, updated_at_bkk])
-
-        # 3. Compare RV vs ATM IV
-        if atm_iv is not None and atm_iv > 0:
-            spread = (atm_iv - rv_annualized) * 100.0
-            if not is_valid_rv:
-                vol_regime_desc = f"ข้อมูล Intraday วันล่าสุดไม่เต็มวัน (มี {bar_count}/355 บาร์) — RV {rv_annualized*100:.2f}% (เพื่อการอ้างอิง)"
-            elif atm_iv > rv_annualized + 0.02:
-                vol_regime_desc = f"IV Premium สูง (Options แพงกว่าแกว่งจริง +{spread:.1f}% เหมาะเทรดในกรอบ)"
-            elif rv_annualized >= atm_iv:
-                vol_regime_desc = f"RV ทะลุ IV (ตลาดแกว่งจริงแรงกว่าคาดการณ์ {rv_annualized*100:.1f}% vs {atm_iv*100:.1f}% ระวัง Breakout)"
-            else:
-                vol_regime_desc = f"สมดุล (IV {atm_iv*100:.1f}% สอดคล้องกับ RV {rv_annualized*100:.1f}%)"
-        else:
-            spread = None
-            vol_regime_desc = f"RV คำนวณได้ {rv_annualized*100:.2f}% ({bar_count} บาร์) แต่ไม่มีค่า ATM IV เปรียบเทียบ"
-
-        return {
-            "rv_annualized": float(rv_annualized),
-            "bar_count": bar_count,
-            "is_valid_rv": is_valid_rv,
-            "iv_rv_spread": float(spread) if spread is not None else None,
-            "vol_regime_desc": vol_regime_desc
-        }
     except Exception as e:
         print(f"[RV] Warning: compute_intraday_rv failed: {e}")
         return {
@@ -1064,8 +1070,43 @@ def compute_intraday_rv(
             "bar_count": 0,
             "is_valid_rv": False,
             "iv_rv_spread": None,
-            "vol_regime_desc": "[INSUFFICIENT FUTURES DATA] ไม่สามารถดึงข้อมูลได้"
+            "vol_regime_desc": "[RV UNAVAILABLE] ไม่สามารถดึงข้อมูลได้",
+            "error": str(e)
         }
+
+    # 2. Persist / UPSERT to daily_realized_vol (fail loudly on DB write errors)
+    upsert_sql = """
+    INSERT INTO daily_realized_vol (trade_date, rv_annualized, bar_count, updated_at_bkk)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(trade_date) DO UPDATE SET
+        rv_annualized = excluded.rv_annualized,
+        bar_count = excluded.bar_count,
+        updated_at_bkk = excluded.updated_at_bkk;
+    """
+    execute_turso_sql(pipeline_url, auth_token, upsert_sql, [trade_date, rv_annualized, bar_count, updated_at_bkk])
+
+    # 3. Compare RV vs ATM IV
+    if atm_iv is not None and atm_iv > 0:
+        spread = (atm_iv - rv_annualized) * 100.0
+        if not is_valid_rv:
+            vol_regime_desc = f"ข้อมูล Intraday วันล่าสุดไม่เต็มวัน (มี {bar_count}/355 บาร์) — RV {rv_annualized*100:.2f}% (เพื่อการอ้างอิง)"
+        elif atm_iv > rv_annualized + 0.02:
+            vol_regime_desc = f"IV Premium สูง (Options แพงกว่าแกว่งจริง +{spread:.1f}% เหมาะเทรดในกรอบ)"
+        elif rv_annualized >= atm_iv:
+            vol_regime_desc = f"RV ทะลุ IV (ตลาดแกว่งจริงแรงกว่าคาดการณ์ {rv_annualized*100:.1f}% vs {atm_iv*100:.1f}% ระวัง Breakout)"
+        else:
+            vol_regime_desc = f"สมดุล (IV {atm_iv*100:.1f}% สอดคล้องกับ RV {rv_annualized*100:.1f}%)"
+    else:
+        spread = None
+        vol_regime_desc = f"RV คำนวณได้ {rv_annualized*100:.2f}% ({bar_count} บาร์) แต่ไม่มีค่า ATM IV เปรียบเทียบ"
+
+    return {
+        "rv_annualized": float(rv_annualized),
+        "bar_count": bar_count,
+        "is_valid_rv": is_valid_rv,
+        "iv_rv_spread": float(spread) if spread is not None else None,
+        "vol_regime_desc": vol_regime_desc
+    }
 
 def compute_volume_profile(
     pipeline_url: str,
@@ -1094,17 +1135,6 @@ def compute_volume_profile(
         LIMIT ?;
         """
         _, rows_counts = execute_turso_sql(pipeline_url, auth_token, sql_counts, [f"{target_date} 23:59:59", front_series, lookback_days])
-
-        if not rows_counts:
-            sql_counts_all = """
-            SELECT SUBSTR(captured_at_bkk, 1, 10) as dt, COUNT(DISTINCT SUBSTR(captured_at_bkk, 1, 16)) as cnt 
-            FROM futures_snapshots 
-            WHERE captured_at_bkk <= ? 
-            GROUP BY dt
-            ORDER BY dt DESC 
-            LIMIT ?;
-            """
-            _, rows_counts = execute_turso_sql(pipeline_url, auth_token, sql_counts_all, [f"{target_date} 23:59:59", lookback_days])
 
         warmup_days = len(rows_counts)
         valid_days = len([r for r in rows_counts if int(r[1] or 0) >= 310])
@@ -1148,29 +1178,31 @@ def compute_volume_profile(
         prev_day = None
 
         for r in rows_bars:
+            if r[2] is None:
+                continue
             ts = str(r[0])
             day_str = ts[:10]
             px = float(r[1]) if r[1] is not None else 0.0
-            tot_v = float(r[2]) if r[2] is not None else 0.0
+            tot_v = float(r[2])
 
             if px <= 0:
                 continue
 
             if prev_day != day_str:
                 prev_day = day_str
-                delta_v = 1.0
+                delta_v = max(0.0, tot_v)
                 prev_vol = tot_v
             else:
                 if prev_vol is not None and tot_v >= prev_vol:
                     delta_v = tot_v - prev_vol
                 else:
-                    delta_v = 1.0
+                    delta_v = 0.0
                 prev_vol = tot_v
 
             # S3: SET50 futures tick = 0.1 point. Bucketing at 1.0 point collapsed
             # distinct price levels and made POC/VAH/VAL 10x coarser than the tick.
             k = round(round(px / VOLUME_PROFILE_BUCKET) * VOLUME_PROFILE_BUCKET, 1)
-            vol_by_price[k] = vol_by_price.get(k, 0.0) + max(1.0, delta_v)
+            vol_by_price[k] = vol_by_price.get(k, 0.0) + max(0.0, delta_v)
 
         total_v = sum(vol_by_price.values()) if vol_by_price else 0.0
         if not vol_by_price or total_v <= 0:
@@ -1249,7 +1281,8 @@ def compute_volume_profile(
             "val": None,
             "warmup_days": 0,
             "valid_days": 0,
-            "confluence_text": "[NO INTRADAY VOLUME DATA]"
+            "confluence_text": "[VOLUME PROFILE UNAVAILABLE]",
+            "error": str(e)
         }
 
 def analyze_late_session_flow(
@@ -1297,9 +1330,37 @@ def analyze_late_session_flow(
         f_close = float(rows_fut[-1][1])
         late_fut_delta = f_close - f_start
 
-        spot_dict = {str(r[0]): float(r[1]) for r in rows_spot if r[1] is not None}
-        s_start = spot_dict.get(str(rows_fut[0][0]), f_start)
-        s_close = spot_dict.get(str(rows_fut[-1][0]), f_close)
+        parsed_spot = []
+        for r in rows_spot:
+            if r[1] is None:
+                continue
+            dt_s = _parse_bkk_timestamp(r[0])
+            if dt_s is not None:
+                parsed_spot.append((dt_s, float(r[1])))
+
+        def _nearest_spot(target_ts: Any, max_window_sec: float = 60.0) -> Optional[float]:
+            dt_f = _parse_bkk_timestamp(target_ts)
+            if dt_f is None or not parsed_spot:
+                return None
+            best_px = None
+            best_diff = None
+            for dt_s, px_s in parsed_spot:
+                diff = abs((dt_s - dt_f).total_seconds())
+                if diff <= max_window_sec and (best_diff is None or diff < best_diff):
+                    best_diff = diff
+                    best_px = px_s
+            return best_px
+
+        s_start = _nearest_spot(rows_fut[0][0])
+        s_close = _nearest_spot(rows_fut[-1][0])
+        if s_start is None or s_close is None:
+            return {
+                "late_fut_delta": None,
+                "late_basis_close": None,
+                "late_basis_delta": None,
+                "has_data": False,
+                "late_session_desc": "⚪ ข้อมูล Spot ช่วงท้ายตลาดยังไม่เพียงพอสำหรับคำนวณ Basis"
+            }
 
         basis_start = f_start - s_start
         basis_close = f_close - s_close
@@ -1330,7 +1391,8 @@ def analyze_late_session_flow(
             "late_basis_close": None,
             "late_basis_delta": None,
             "has_data": False,
-            "late_session_desc": "⚪ ไม่สามารถดึงข้อมูลช่วงท้ายตลาดได้"
+            "late_session_desc": "⚪ ไม่สามารถดึงข้อมูลช่วงท้ายตลาดได้",
+            "error": str(e)
         }
 
 def fetch_volatility_time_series(
@@ -1353,7 +1415,7 @@ def fetch_volatility_time_series(
         SELECT trade_date, atm_iv 
         FROM analytics_premarket_log 
         WHERE trade_date <= ? 
-        ORDER BY trade_date ASC 
+        ORDER BY trade_date DESC 
         LIMIT ?;
         """
         _, rows_log = execute_turso_sql(pipeline_url, auth_token, sql_log, [current_date, lookback_days])
@@ -1361,14 +1423,14 @@ def fetch_volatility_time_series(
             if r[0] and r[1] is not None:
                 iv_map[str(r[0])] = float(r[1])
     except Exception as e:
-        print(f"[VOL_SERIES] Note: fetch analytics_premarket_log: {e}")
+        print(f"[VOL_SERIES] Warning: failed fetching analytics_premarket_log: {e}")
 
     try:
         sql_rv = """
         SELECT trade_date, rv_annualized, bar_count 
         FROM daily_realized_vol 
         WHERE bar_count >= 310 AND trade_date <= ? 
-        ORDER BY trade_date ASC 
+        ORDER BY trade_date DESC 
         LIMIT ?;
         """
         _, rows_rv = execute_turso_sql(pipeline_url, auth_token, sql_rv, [current_date, lookback_days])
@@ -1376,7 +1438,7 @@ def fetch_volatility_time_series(
             if r[0] and r[1] is not None:
                 rv_map[str(r[0])] = float(r[1])
     except Exception as e:
-        print(f"[VOL_SERIES] Note: fetch daily_realized_vol: {e}")
+        print(f"[VOL_SERIES] Warning: failed fetching daily_realized_vol: {e}")
 
     # Add or update current session
     if current_atm_iv is not None:
@@ -1468,13 +1530,11 @@ def generate_thai_trading_playbook(
 
     # ---------------------------------------------------------------- ready/pending
     pending = []                     # สิ่งที่ข้อมูลยังไม่พอ — แสดงรวมบรรทัดเดียว
-    ready = 0
 
     flip_missing = gamma_flip_val is None or (isinstance(gamma_flip_val, float) and math.isnan(gamma_flip_val))
     gamma_mode = "unknown" if flip_missing else ("positive" if is_positive_gamma else "negative")
 
     if atm_iv is not None and atm_iv > 0:
-        ready += 1
         if atm_iv < 0.10:
             iv_desc = "ต่ำมาก กรอบแคบ"
         elif atm_iv <= 0.15:
@@ -1485,12 +1545,9 @@ def generate_thai_trading_playbook(
     else:
         iv_cell = "<i>—</i>"
         pending.append("ATM IV")
-    ready += 3                       # settlement + tactical levels + walls/max pain
 
     if gamma_mode == "unknown":
         pending.append("Gamma Flip (ไม่พบจุดตัด GEX)")
-    else:
-        ready += 1
 
     # ---------------------------------------------------------------- flow regime
     # Branch on the already-classified regime instead of re-deriving it from signs:
@@ -1506,15 +1563,13 @@ def generate_thai_trading_playbook(
     oi_note = f"{delta_oi:+,} สัญญา" + (f" = {oi_share:.3f}% ของ OI" if oi_share is not None else "")
     if flow_kind == "neutral" and oi_share is not None and oi_share < FLOW_NEUTRAL_OI_PCT * 100.0:
         pending.append("ทิศทาง flow (OI เปลี่ยนระดับ noise)")
-    else:
-        ready += 1
 
     # ---------------------------------------------------------------- plan skeleton
     _l_lo = lower_1sd if lower_1sd is not None else sup_1
     long_entry_lo, long_entry_hi = min(_l_lo, sup_1), max(_l_lo, sup_1)
     _s_hi = upper_1sd if upper_1sd is not None else res_1 + 3.0
     short_entry_lo, short_entry_hi = min(res_1, _s_hi), max(res_1, _s_hi)
-    sl_long = min(sup_2, f_cost) if flow_kind == "trend" else sup_2
+    sl_long = min(sup_2, f_cost) if (flow_kind == "trend" and f_cost is not None) else sup_2
     sl_short = max(short_entry_hi, res_1 + 3.0)
 
     long_targets = [float(res_1)]
@@ -1559,7 +1614,6 @@ def generate_thai_trading_playbook(
         if rv_ann is None or bar_count < 10:
             pending.append(f"RV vs IV ({bar_count}/10 บาร์)")
         else:
-            ready += 1
             iv_ref = f" vs ATM IV <code>{atm_iv * 100:.2f}%</code>" if atm_iv else ""
             rv_line = (
                 f"  • RV <code>{rv_ann * 100:.2f}%</code>{iv_ref}"
@@ -1573,7 +1627,6 @@ def generate_thai_trading_playbook(
         if poc is None or vah is None or val is None or valid_days < VOLUME_PROFILE_MIN_DAYS:
             pending.append(f"Volume Profile ({valid_days}/20 วัน, ต้องการ ≥{VOLUME_PROFILE_MIN_DAYS})")
         else:
-            ready += 1
             profile_line = (
                 f"  • Volume Profile {valid_days} วัน: POC <code>{poc:.0f}</code> | "
                 f"VA <code>{val:.0f}–{vah:.0f}</code>"
@@ -1584,7 +1637,6 @@ def generate_thai_trading_playbook(
         if not late_session.get("has_data", True):
             pending.append("Late Session (16:30–16:55 ไม่มีบาร์)")
         else:
-            ready += 1
             late_line = (
                 f"  • ท้ายตลาด 16:30–16:55: Fut <code>{late_session['late_fut_delta']:+.1f}</code> | "
                 f"Basis <code>{late_session['late_basis_close']:+.2f}</code>"
@@ -1657,7 +1709,11 @@ def generate_thai_trading_playbook(
         lines.append(f"⏳ <b>ยังไม่พร้อม:</b> {' · '.join(pending)}")
 
     lines.append('🌐 <b>กราฟละเอียด:</b> <a href="https://met37818-stack.github.io/tfex-quant-analytics/">เปิด Dashboard</a>')
-    return "\n".join(lines)
+    msg = "\n".join(lines)
+    if len(msg) > TELEGRAM_LIMIT:
+        keep = max(0, TELEGRAM_LIMIT - len(TRUNCATION_NOTICE) - 1)
+        msg = msg[:keep].rsplit("\n", 1)[0] + "\n" + TRUNCATION_NOTICE
+    return msg
 
 
 def flow_kind_text(kind: str) -> str:
@@ -1665,6 +1721,7 @@ def flow_kind_text(kind: str) -> str:
         "trend": "เปิดสถานะใหม่ตามทิศ — ใช้ได้เฉพาะเมื่อ OI เปลี่ยนเกินเกณฑ์",
         "reduce": "ปิดสถานะเดิม — สัญญาณอ่อนกว่าเปิดใหม่ ใช้ประกอบเท่านั้น",
         "range": "ไม่ชี้นำ — ใช้ระดับราคา/OI เป็นหลัก",
+        "neutral": "ไม่ชี้นำ — ใช้ระดับราคา/OI เป็นหลัก",
     }.get(kind, "ไม่ชี้นำ")
 
 
@@ -1726,8 +1783,10 @@ def build_interactive_dashboard(
     else:
         f_dates = [trade_date]
         f_px = [futures_ref]
-        f_cost = [foreign_footprint.get("cost_basis", futures_ref) if foreign_footprint else futures_ref]
-        f_net = [foreign_footprint.get("cum_foreign_net", 0) if foreign_footprint else 0]
+        _cb = foreign_footprint.get("cost_basis") if foreign_footprint else None
+        _fn = foreign_footprint.get("cum_foreign_net") if foreign_footprint else None
+        f_cost = [_cb if _cb is not None else futures_ref]
+        f_net = [_fn if _fn is not None else 0]
 
     f_bar_colors = ["#00E676" if x >= 0 else "#FF1744" for x in f_net]
 
@@ -2002,16 +2061,13 @@ def build_interactive_dashboard(
         f.write(final_html)
 
     # Save copy to public/index.html for GitHub Pages deployment
-    try:
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        public_dir = os.path.join(script_dir, "public")
-        os.makedirs(public_dir, exist_ok=True)
-        public_index_path = os.path.join(public_dir, "index.html")
-        with open(public_index_path, "w", encoding="utf-8") as f:
-            f.write(final_html)
-        print(f"[PAGES] Dashboard copy successfully saved to {public_index_path}")
-    except Exception as e:
-        print(f"[PAGES] Warning: Failed to save dashboard to public/index.html: {e}")
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    public_dir = os.path.join(script_dir, "public")
+    os.makedirs(public_dir, exist_ok=True)
+    public_index_path = os.path.join(public_dir, "index.html")
+    with open(public_index_path, "w", encoding="utf-8") as f:
+        f.write(final_html)
+    print(f"[PAGES] Dashboard copy successfully saved to {public_index_path}")
 
     return html_path
 
@@ -2203,7 +2259,9 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
 
         if tg_token and tg_chat_id and not no_telegram:
             print(f"[TELEGRAM] Dispatching test notification to Chat ID {tg_chat_id}...")
-            send_telegram_alert(tg_token, tg_chat_id, telegram_text)
+            if not send_telegram_alert(tg_token, tg_chat_id, telegram_text):
+                print("[TEST] FAILED: Telegram test notification delivery failed.")
+                sys.exit(1)
         else:
             print("[TELEGRAM] Telegram credentials not configured or --no-telegram enabled. Test output displayed locally.")
 
@@ -2275,7 +2333,12 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         "SELECT series, settlement_price, volume, oi FROM eod_futures_series WHERE trade_date = ?;",
         [t_0]
     )
-    futures_dict = {r[0]: {"settlement": float(r[1]), "vol": int(r[2] or 0), "oi": int(r[3] or 0)} for r in rows_f}
+    futures_dict = {}
+    for r in rows_f:
+        if r[1] is None:
+            print(f"[WARN] Skipping futures series {r[0]} on {t_0} with NULL settlement_price.")
+            continue
+        futures_dict[r[0]] = {"settlement": float(r[1]), "vol": int(r[2] or 0), "oi": int(r[3] or 0)}
 
     # 4.2 Determine Front & Next Active Quarter Series
     quarterly_series = [s for s in futures_dict.keys() if len(s) == 6 and s[3] in ("H", "M", "U", "Z")]
@@ -2293,16 +2356,19 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     # 4.3 THOR Interest Rate (All Tenors for Dynamic Matching)
     _, thor_rows = execute_turso_sql(
         pipeline_url, turso_token,
-        "SELECT thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1;",
+        "SELECT trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1;",
         [t_0]
     )
     thor_dict = {"overnight": None, "1m": None, "3m": None, "6m": None}
     if thor_rows and thor_rows[0]:
         r_th = thor_rows[0]
-        thor_dict["overnight"] = r_th[0] if len(r_th) > 0 else None
-        thor_dict["1m"] = r_th[1] if len(r_th) > 1 else None
-        thor_dict["3m"] = r_th[2] if len(r_th) > 2 else None
-        thor_dict["6m"] = r_th[3] if len(r_th) > 3 else None
+        thor_trade_date = r_th[0]
+        if thor_trade_date != t_0:
+            print(f"[WARN] Stale THOR rate: latest eod_thor_rates row is {thor_trade_date}, expected {t_0}.")
+        thor_dict["overnight"] = r_th[1] if len(r_th) > 1 else None
+        thor_dict["1m"] = r_th[2] if len(r_th) > 2 else None
+        thor_dict["3m"] = r_th[3] if len(r_th) > 3 else None
+        thor_dict["6m"] = r_th[4] if len(r_th) > 4 else None
 
     # 4.4 Expiry Calculations (Penultimate Business Day)
     t_0_dt = datetime.datetime.strptime(t_0, "%Y-%m-%d").date()
@@ -2333,11 +2399,23 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     opts_df = pd.DataFrame(rows_o, columns=cols_o)
     print(f"[DATA] Total Options Series Loaded: {len(opts_df)}")
 
+    def _filter_options_series(df: pd.DataFrame, target_series: str) -> pd.DataFrame:
+        if df.empty:
+            return df.copy()
+        short_series = target_series[3:] if len(target_series) == 6 and target_series.startswith("S50") else target_series
+        series_col = df["series"].astype(str)
+        symbol_col = df["symbol"].astype(str)
+        mask = (series_col == target_series) | (series_col == short_series) | symbol_col.str.startswith(target_series)
+        return df[mask].copy()
+
     # 5. Black-76 IV and Greeks Calculations
     # Front Quarter
-    front_opts = opts_df[opts_df["series"] == front_series].copy()
+    front_opts = _filter_options_series(opts_df, front_series)
     front_iv_list = []
     for _, opt in front_opts.iterrows():
+        if opt["strike"] is None or opt["option_type"] is None:
+            front_iv_list.append(None)
+            continue
         p = float(opt["settlement_price"]) if opt["settlement_price"] is not None else 0.0
         k = float(opt["strike"])
         otype = str(opt["option_type"]).upper()
@@ -2346,10 +2424,13 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     front_opts["iv"] = front_iv_list
 
     # Next Quarter
-    next_opts = opts_df[opts_df["series"] == next_series].copy()
+    next_opts = _filter_options_series(opts_df, next_series)
     next_ref = futures_dict[next_series]["settlement"]
     next_iv_list = []
     for _, opt in next_opts.iterrows():
+        if opt["strike"] is None or opt["option_type"] is None:
+            next_iv_list.append(None)
+            continue
         p = float(opt["settlement_price"]) if opt["settlement_price"] is not None else 0.0
         k = float(opt["strike"])
         otype = str(opt["option_type"]).upper()
@@ -2358,7 +2439,10 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     next_opts["iv"] = next_iv_list
 
     # Calculate ATM IV (Closest strike to futures_ref)
-    strikes_front = sorted(front_opts["strike"].unique())
+    strikes_front = sorted(front_opts["strike"].dropna().astype(float).unique())
+    if not strikes_front:
+        print(f"[ERROR] No options strikes found for front series {front_series} on {t_0}.")
+        sys.exit(1)
     atm_strike = min(strikes_front, key=lambda k: abs(k - futures_ref))
     atm_records = front_opts[(front_opts["strike"] == atm_strike) & (front_opts["iv"].notnull())]
     if not atm_records.empty:
@@ -2414,6 +2498,10 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
             "put_gex_mb": put_gex,
             "net_gex_mb": net_gex
         })
+
+    if not gex_records:
+        print(f"[ERROR] Failed to solve implied volatility for any strike in {front_series} on {t_0} (skipped {skipped_gex_strikes} strikes).")
+        sys.exit(1)
 
     res_df = pd.DataFrame(gex_records)
     res_df["cum_gex"] = res_df["net_gex_mb"].cumsum()
@@ -2533,7 +2621,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         inst_net = int(inv_rows[0][2] or 0)
         local_net = int(inv_rows[0][3] or 0)
     else:
-        foreign_net, inst_net, local_net = 0, 0, 0
+        print(f"[ERROR] Missing eod_investor_types ('Equity Index Futures') for {t_0}; aborting to avoid stale/zero flow.")
+        sys.exit(1)
 
     _, mkt_oi_0 = execute_turso_sql(
         pipeline_url, turso_token,
@@ -2585,8 +2674,14 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         futures_ref=futures_ref,
         lookback_days=60
     )
-    print(f"[FOOTPRINT] Foreign 60D Cum Net: {foreign_footprint['cum_foreign_net']:+,} contracts | Cost Basis: {foreign_footprint['cost_basis']:.1f} ({foreign_footprint['pnl_status']})")
-    print(f"[FOOTPRINT] Foreign Flow Z-Score: {foreign_footprint['z_score']:+.2f} ({foreign_footprint['z_desc']})")
+    _cum_net = foreign_footprint.get("cum_foreign_net")
+    _cost_basis = foreign_footprint.get("cost_basis")
+    _z_score = foreign_footprint.get("z_score")
+    _cum_net_str = f"{_cum_net:+,}" if _cum_net is not None else "N/A"
+    _cost_basis_str = f"{_cost_basis:.1f}" if _cost_basis is not None else "N/A"
+    _z_score_str = f"{_z_score:+.2f}" if _z_score is not None else "N/A"
+    print(f"[FOOTPRINT] Foreign 60D Cum Net: {_cum_net_str} contracts | Cost Basis: {_cost_basis_str} ({foreign_footprint['pnl_status']})")
+    print(f"[FOOTPRINT] Foreign Flow Z-Score: {_z_score_str} ({foreign_footprint['z_desc']})")
     print(f"[FOOTPRINT] Price-Flow Divergence: {foreign_footprint['divergence_text']}")
 
     print("[FOOTPRINT] Analyzing Options Strike Footprint (ΔOI & ΔIV)...")
@@ -2602,14 +2697,22 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         T_front_tprev=T_front_tprev,
         r_rf=r_rf
     )
-    print(f"[FOOTPRINT] Options Foreign Net: Call {options_footprint['foreign_call_net']:+,} | Put {options_footprint['foreign_put_net']:+,}")
+    _f_call = options_footprint.get("foreign_call_net")
+    _f_put = options_footprint.get("foreign_put_net")
+    _f_call_str = f"{_f_call:+,}" if _f_call is not None else "N/A"
+    _f_put_str = f"{_f_put:+,}" if _f_put is not None else "N/A"
+    print(f"[FOOTPRINT] Options Foreign Net: Call {_f_call_str} | Put {_f_put_str}")
     if options_footprint.get("top_call_strike") is not None:
-        print(f"[FOOTPRINT] Top Call Expansion: Strike {options_footprint['top_call_strike']:.0f} (ΔOI: {options_footprint['top_call_doi']:+,}, ΔIV: {options_footprint['top_call_div']:+.2f}%) -> {options_footprint['call_intent']}")
+        _call_div = options_footprint.get("top_call_div")
+        _call_div_str = f"{_call_div:+.2f}%" if _call_div is not None else "N/A"
+        print(f"[FOOTPRINT] Top Call Expansion: Strike {options_footprint['top_call_strike']:.0f} (ΔOI: {options_footprint['top_call_doi']:+,}, ΔIV: {_call_div_str}) -> {options_footprint['call_intent']}")
     else:
         print(f"[FOOTPRINT] Top Call Expansion: {options_footprint['call_intent']}")
 
     if options_footprint.get("top_put_strike") is not None:
-        print(f"[FOOTPRINT] Top Put Expansion : Strike {options_footprint['top_put_strike']:.0f} (ΔOI: {options_footprint['top_put_doi']:+,}, ΔIV: {options_footprint['top_put_div']:+.2f}%) -> {options_footprint['put_intent']}")
+        _put_div = options_footprint.get("top_put_div")
+        _put_div_str = f"{_put_div:+.2f}%" if _put_div is not None else "N/A"
+        print(f"[FOOTPRINT] Top Put Expansion : Strike {options_footprint['top_put_strike']:.0f} (ΔOI: {options_footprint['top_put_doi']:+,}, ΔIV: {_put_div_str}) -> {options_footprint['put_intent']}")
     else:
         print(f"[FOOTPRINT] Top Put Expansion : {options_footprint['put_intent']}")
 
@@ -2752,50 +2855,54 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         total_oi=tot_oi_0,
     )
 
-    # 10. Persist Log to Turso Database
-    print("[DATABASE] Logging pre-market execution record to analytics_premarket_log...")
-    upsert_sql = """
-    INSERT INTO analytics_premarket_log (
-        trade_date, futures_ref, atm_iv, gamma_flip, call_wall, put_wall, max_pain, foreign_regime, sent_at_bkk
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(trade_date) DO UPDATE SET
-        futures_ref = excluded.futures_ref,
-        atm_iv = excluded.atm_iv,
-        gamma_flip = excluded.gamma_flip,
-        call_wall = excluded.call_wall,
-        put_wall = excluded.put_wall,
-        max_pain = excluded.max_pain,
-        foreign_regime = excluded.foreign_regime,
-        sent_at_bkk = excluded.sent_at_bkk;
-    """
-    execute_turso_sql(
-        pipeline_url, turso_token, upsert_sql,
-        [
-            t_0,
-            futures_ref,
-            atm_iv,
-            gamma_flip_val if not math.isnan(gamma_flip_val) else None,
-            call_wall,
-            put_wall,
-            max_pain,
-            flow_regime,
-            now_bkk.strftime("%Y-%m-%d %H:%M:%S")
-        ]
-    )
-    print(f"[DATABASE] Execution record successfully committed for trade_date = {t_0}.")
-
-    # 11. Dispatch to Telegram
+    # 10. Dispatch to Telegram (before DB log commit so failed alerts are retried)
+    telegram_ok = True
     if no_telegram:
         print("[TELEGRAM] --no-telegram flag supplied. Skipping Telegram delivery.")
     elif tg_token and tg_chat_id:
         print(f"[TELEGRAM] Dispatching alert to Chat ID {tg_chat_id}...")
-        send_telegram_alert(
+        telegram_ok = bool(send_telegram_alert(
             bot_token=tg_token,
             chat_id=tg_chat_id,
             message_html=telegram_text
-        )
+        ))
+        if not telegram_ok:
+            print("[ERROR] Telegram alert delivery failed; skipping analytics_premarket_log commit.")
     else:
         print("[TELEGRAM] Warning: Telegram credentials not set. Delivery skipped.")
+
+    # 11. Persist Log to Turso Database (only when Telegram succeeded or was skipped)
+    if telegram_ok:
+        print("[DATABASE] Logging pre-market execution record to analytics_premarket_log...")
+        upsert_sql = """
+        INSERT INTO analytics_premarket_log (
+            trade_date, futures_ref, atm_iv, gamma_flip, call_wall, put_wall, max_pain, foreign_regime, sent_at_bkk
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(trade_date) DO UPDATE SET
+            futures_ref = excluded.futures_ref,
+            atm_iv = excluded.atm_iv,
+            gamma_flip = excluded.gamma_flip,
+            call_wall = excluded.call_wall,
+            put_wall = excluded.put_wall,
+            max_pain = excluded.max_pain,
+            foreign_regime = excluded.foreign_regime,
+            sent_at_bkk = excluded.sent_at_bkk;
+        """
+        execute_turso_sql(
+            pipeline_url, turso_token, upsert_sql,
+            [
+                t_0,
+                futures_ref,
+                atm_iv,
+                gamma_flip_val if not math.isnan(gamma_flip_val) else None,
+                call_wall,
+                put_wall,
+                max_pain,
+                flow_regime,
+                now_bkk.strftime("%Y-%m-%d %H:%M:%S")
+            ]
+        )
+        print(f"[DATABASE] Execution record successfully committed for trade_date = {t_0}.")
 
     # 12. Cleanup Local HTML File
     if os.path.exists(html_file):
@@ -2804,6 +2911,9 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
             print(f"[CLEANUP] Temporary interactive report {html_file} deleted.")
         except Exception as e:
             print(f"[CLEANUP] Warning: Failed to remove {html_file}: {e}")
+
+    if not telegram_ok:
+        sys.exit(1)
 
     duration = (datetime.datetime.now(BKK_TZ) - start_time).total_seconds()
     print("=" * 75)

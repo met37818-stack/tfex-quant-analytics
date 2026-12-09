@@ -73,9 +73,9 @@ jobs:
         uses: actions/deploy-pages@v4
 
       - name: Report runner failure to Telegram
-        # The job's own code sends its own failure message when it gets that far. This
-        # step catches what it cannot: a timeout, a cancelled run, or a crash before
-        # the entry point (a failed install, an OOM kill). Uses curl only.
+        # pre_market_radar.py has no top-level failure-alert handler; this step
+        # reports any workflow failure, timeout, cancellation, or early crash
+        # directly to Telegram using curl.
         if: failure() || cancelled()
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}

@@ -68,7 +68,7 @@ class TestCDCResampler(unittest.TestCase):
         self.assertAlmostEqual(sum_sq, 0.0)
 
     def test_dynamic_thor_rate_fail_loud(self):
-        empty_record = {"thor_overnight": None, "thor_1m": None, "thor_3m": None, "thor_6m": None}
+        empty_record = {"overnight": None, "1m": None, "3m": None, "6m": None}
         with self.assertRaises(ValueError):
             select_dynamic_thor_rate(empty_record, dte=30)
 
