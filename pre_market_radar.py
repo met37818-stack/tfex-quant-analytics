@@ -1524,50 +1524,41 @@ def generate_thai_trading_playbook(
     greeks_edge: dict = None,
     total_oi: int = None,
     total_oi_prev: int = None,
+    next_series_info: dict = None,
 ) -> str:
     """
-    Renders the daily Thai playbook.
-
-    Design rule: the message separates what was MEASURED from what was INFERRED,
-    because a trader acting on this needs to know which numbers are facts and which
-    are model assumptions. Anything the pipeline cannot support is listed once in a
-    "ยังไม่พร้อม" line instead of being printed as 0.0 or as a confident label.
+    Renders the daily Thai playbook separated into:
+      1) Highlighted actionable trade plan (zero abbreviations/jargon)
+      2) Supporting market context & pending items
     """
     res_1 = tactical_levels["res_1"]
-    res_1_oi = tactical_levels.get("res_1_oi", 0)
-    res_2 = tactical_levels["res_2"]
-    res_2_oi = tactical_levels.get("res_2_oi", 0)
     sup_1 = tactical_levels["sup_1"]
-    sup_1_oi = tactical_levels.get("sup_1_oi", 0)
+    res_2 = tactical_levels["res_2"]
     sup_2 = tactical_levels["sup_2"]
-    sup_2_oi = tactical_levels.get("sup_2_oi", 0)
-
     f_cost = foreign_footprint.get("cost_basis", futures_ref) if foreign_footprint else futures_ref
 
     # ---------------------------------------------------------------- ready/pending
-    pending = []                     # สิ่งที่ข้อมูลยังไม่พอ — แสดงรวมบรรทัดเดียว
+    pending = []
 
     flip_missing = gamma_flip_val is None or (isinstance(gamma_flip_val, float) and math.isnan(gamma_flip_val))
     gamma_mode = "unknown" if flip_missing else ("positive" if is_positive_gamma else "negative")
 
     if atm_iv is not None and atm_iv > 0:
         if atm_iv < 0.10:
-            iv_desc = "ต่ำมาก กรอบแคบ"
+            iv_desc = "แกว่งแคบ"
         elif atm_iv <= 0.15:
             iv_desc = "ปกติ"
         else:
-            iv_desc = "สูง ควรกระชับจุดคัต"
-        iv_cell = f"<code>{atm_iv * 100:.2f}%</code> <i>({iv_desc})</i>"
+            iv_desc = "ผันผวนสูง"
+        iv_text = f"{atm_iv * 100:.1f}% ({iv_desc})"
     else:
-        iv_cell = "<i>—</i>"
-        pending.append("ATM IV")
+        iv_text = "ยังไม่ทราบ"
+        pending.append("ความผันผวนคาดการณ์")
 
     if gamma_mode == "unknown":
-        pending.append("Gamma Flip (ไม่พบจุดตัด GEX)")
+        pending.append("จุดเปลี่ยนโซนตามเทรนด์/แกว่งในกรอบ")
 
     # ---------------------------------------------------------------- flow regime
-    # Branch on the already-classified regime instead of re-deriving it from signs:
-    # the sign test alone labels a 0.001% OI move as a regime.
     if flow_regime.startswith("New Long") or flow_regime.startswith("New Short"):
         flow_kind = "trend"
     elif flow_regime.startswith("Short Covering") or flow_regime.startswith("Long Liquidation"):
@@ -1579,9 +1570,8 @@ def generate_thai_trading_playbook(
     oi_share = (abs(delta_oi) / oi_base * 100.0) if oi_base else None
     oi_threshold_pct = FLOW_NEUTRAL_OI_PCT * 100.0
     oi_confirmed = oi_share is not None and oi_share >= oi_threshold_pct
-    oi_note = f"{delta_oi:+,} สัญญา" + (f" = {oi_share:.3f}% ของ OI" if oi_share is not None else "")
     if flow_kind == "neutral" and oi_share is not None and oi_share < oi_threshold_pct:
-        pending.append("ทิศทาง flow (OI เปลี่ยนระดับ noise)")
+        pending.append("ทิศทางรายใหญ่ (สัญญาคงค้างเปลี่ยนน้อย)")
 
     # ---------------------------------------------------------------- plan skeleton
     _l_lo = lower_1sd if lower_1sd is not None else sup_1
@@ -1598,149 +1588,177 @@ def generate_thai_trading_playbook(
     if abs(sup_1 - long_entry_lo) >= 1.0:
         short_targets.append(float(long_entry_lo))
 
-    if gamma_mode == "negative":
-        breaks = []
-        if upper_1sd is not None:
-            breaks.append(f"เหนือ <code>{upper_1sd:.1f}</code>")
-        if lower_1sd is not None:
-            breaks.append(f"ใต้ <code>{lower_1sd:.1f}</code>")
-        break_text = (" (" + " / ".join(breaks) + ")") if breaks else ""
-        central = (
-            f"Negative Gamma: ใต้จุด Flip ดีลเลอร์ hedge ตามเทรนด์ → "
-            f"หลัก: เล่นตามทิศที่เบรก{break_text} | "
-            f"รอง: แผนดักรับ/ขายด้านบนเป็นตัวเลือกสวนกรอบ (จำกัดครึ่งไซส์ เฉพาะเมื่อมีสัญญาณกลับตัว)"
+    def _format_thai_leg(side: str, lo: float, hi: float, stop: float, targets: list, is_half: bool) -> str:
+        verb = ("ดักซื้อ" if side == "long" else "ดักขาย") if is_half else ("รอซื้อ" if side == "long" else "รอขาย")
+        size_note = " (ใช้เงินครึ่งเดียว)" if is_half else ""
+        op = "ต่ำกว่า" if side == "long" else "สูงกว่า"
+        entry_ref = hi if side == "long" else lo
+        tp_parts = []
+        low_rr = False
+        for t in targets:
+            ratio_str = rr(t, entry_ref, stop)
+            if ratio_str != "n/a":
+                try:
+                    if float(ratio_str.split(":")[1]) < 1.0:
+                        low_rr = True
+                except (IndexError, ValueError):
+                    pass
+            tp_parts.append(f"<b>{t:.0f}</b> (กำไร:ขาดทุน {ratio_str})")
+        warn = " ⚠️ ไม่คุ้มเสี่ยง" if low_rr else ""
+        return (
+            f"• <b>{verb}</b>{size_note} ช่วง <b>{lo:.1f}–{hi:.1f}</b>\n"
+            f"  ตัดขาดทุน{op} <b>{stop:.0f}</b> · เป้าหมาย {' → '.join(tp_parts)}{warn}"
         )
-        sd_note = f" ({0.5 * expected_move_1d:.1f} จุด)" if expected_move_1d is not None else ""
-        no_trade = f"ไม่เทรดถ้าระยะแกว่งระหว่างวันในโซน {sup_1:.0f}–{res_1:.0f} แคบกว่า 0.5×1-SD{sd_note}"
-        long_style, short_style = "ดักรับ (ครึ่งไซส์)", "ดักขาย (ครึ่งไซส์)"
-    elif gamma_mode == "positive":
-        central = (
-            "Positive Gamma: ดีลเลอร์ซับแรงเหวี่ยง → Mean Reversion ในกรอบใช้ได้ "
-            "แต่ต้องรอราคาแตะขอบกรอบ"
-        )
-        no_trade = f"ไม่เทรดถ้าราคาเปิดเกิน {res_1:.0f} หรือหลุด {sup_1:.0f} ตั้งแต่เช้า"
-        long_style = short_style = "เข้า"
-    else:
-        central = "ไม่รู้โซน gamma → ใช้ระดับราคา/OI เป็นหลัก ลดไซส์และรอ confirmation"
-        no_trade = "ไม่เทรดเมื่อไม่มีสัญญาณ confirmation ที่ระดับราคา"
-        long_style = short_style = "เข้า"
 
-    # flow ที่บอกว่า "ปิดสถานะ" ไม่ควรถูกอ่านเป็นสัญญาณเดียวกับ "เปิดใหม่"
+    is_half_fade = (gamma_mode == "negative")
+    long_leg = _format_thai_leg("long", long_entry_lo, long_entry_hi, sl_long, long_targets, is_half=is_half_fade)
+    short_leg = _format_thai_leg("short", short_entry_lo, short_entry_hi, sl_short, short_targets, is_half=is_half_fade)
 
     # ---------------------------------------------------------------- thin sections
-    rv_line = None
+    rv_context = None
     if intraday_rv:
         bar_count = intraday_rv.get("bar_count", 0)
         rv_ann = intraday_rv.get("rv_annualized")
         if rv_ann is None or bar_count < 10:
-            pending.append(f"RV vs IV ({bar_count}/10 บาร์)")
+            pending.append(f"ความผันผวนจริง ({bar_count}/10 แท่ง)")
         else:
-            iv_ref = f" vs ATM IV <code>{atm_iv * 100:.2f}%</code>" if atm_iv else ""
-            rv_line = (
-                f"  • RV <code>{rv_ann * 100:.2f}%</code>{iv_ref}"
-                f" ({bar_count} บาร์) — {intraday_rv.get('vol_regime_desc', '')}"
-            )
+            rv_pct = rv_ann * 100.0
+            if atm_iv is not None and atm_iv > 0:
+                iv_pct = atm_iv * 100.0
+                if rv_pct > iv_pct + 1.0:
+                    cmp_note = "สูงกว่าที่ตลาดคาด (ระวังราคาแกว่งแรง)"
+                elif iv_pct > rv_pct + 1.0:
+                    cmp_note = "ต่ำกว่าที่ตลาดคาด (เหมาะเล่นในกรอบ)"
+                else:
+                    cmp_note = "ใกล้เคียงที่ตลาดคาด"
+                rv_context = f"แกว่งจริง {rv_pct:.1f}% เทียบกับที่ตลาดคาด {iv_pct:.1f}% — {cmp_note}"
+            else:
+                rv_context = f"แกว่งจริง {rv_pct:.1f}% (เก็บข้อมูล {bar_count} นาที)"
 
-    profile_line = None
+    profile_context = None
     if volume_profile:
         valid_days = volume_profile.get("valid_days", 0)
         warmup_days = volume_profile.get("warmup_days", valid_days)
         poc, vah, val = volume_profile.get("poc"), volume_profile.get("vah"), volume_profile.get("val")
         if poc is None or vah is None or val is None or valid_days < VOLUME_PROFILE_MIN_DAYS:
             pending.append(
-                f"Volume Profile (ครบ {valid_days}/20 วัน · ดิบ {warmup_days} วัน, ต้อง ≥{VOLUME_PROFILE_MIN_DAYS})"
+                f"โซนซื้อขายหนาแน่น (ครบ {valid_days}/20 วัน · มีข้อมูล {warmup_days} วัน, ต้อง ≥{VOLUME_PROFILE_MIN_DAYS})"
             )
         else:
-            profile_line = (
-                f"  • Volume Profile {valid_days} วัน: POC <code>{poc:.0f}</code> | "
-                f"VA <code>{val:.0f}–{vah:.0f}</code>"
-            )
+            profile_context = f"โซนซื้อขายหนาแน่น ({valid_days} วัน): จุดหลัก {poc:.0f} (กรอบ {val:.0f}–{vah:.0f})"
 
-    late_line = None
+    late_context = None
     if late_session:
         if not late_session.get("has_data", True):
-            pending.append("Late Session (16:30–16:55 ไม่มีบาร์)")
+            pending.append("ข้อมูลท้ายตลาด 16:30–16:55")
         else:
-            late_line = (
-                f"  • ท้ายตลาด 16:30–16:55: Fut <code>{late_session['late_fut_delta']:+.1f}</code> | "
-                f"Basis <code>{late_session['late_basis_close']:+.2f}</code>"
-                f" (Δ{late_session['late_basis_delta']:+.2f})"
+            late_context = (
+                f"ท้ายตลาด (16:30–16:55): ฟิวเจอร์ส {late_session['late_fut_delta']:+.1f} จุด · "
+                f"ส่วนต่างดัชนีปิด {late_session['late_basis_close']:+.2f} (เปลี่ยน {late_session['late_basis_delta']:+.2f})"
             )
 
-    # ---------------------------------------------------------------- plain Thai output
-    em_text = (f"<code>{lower_1sd:.1f}</code>–<code>{upper_1sd:.1f}</code> (±{expected_move_1d:.1f})"
-               if expected_move_1d is not None else "<i>ยังไม่พร้อม</i>")
+    # ---------------------------------------------------------------- Part 1: Highlighted Trade Plan
+    range_text = (
+        f"กรอบคาดการณ์วันนี้: <b>{lower_1sd:.1f} – {upper_1sd:.1f}</b> (±{expected_move_1d:.1f} จุด)"
+        if expected_move_1d is not None else "กรอบคาดการณ์วันนี้: <i>ยังไม่พร้อม</i>"
+    )
+
     lines = [
-        f"🎯 <b>[Quant] แผนเทรด SET50 ({front_series}) · {_short_thai_date(trade_date)} ({as_of_time_bkk} น.)</b>",
+        f"<b>[Quant] แผนเทรด SET50 ({front_series}) · {_short_thai_date(trade_date)} ({as_of_time_bkk} น.)</b>",
+        f"ราคาปิดอ้างอิง: <b>{futures_ref:.1f}</b> | {range_text}",
         "",
-        f"• <b>ราคาอ้างอิง:</b> <code>{futures_ref:.1f}</code> · ATM IV {iv_cell} · กรอบ 1-SD {em_text}",
+        "<b>━━━ สรุปแผนเทรด (ส่วนสำคัญ) ━━━</b>",
     ]
 
-    book = LevelBook(
-        res2=Level(res_2, res_2_oi), res1=Level(res_1, res_1_oi),
-        sup1=Level(sup_1, sup_1_oi), sup2=Level(sup_2, sup_2_oi),
-        put_wall=put_wall, call_wall=call_wall, max_pain=max_pain,
-    )
-    lines.append(f"• <b>แนวรับ-ต้าน:</b> {book.ladder_line()}")
-    if book.walls_line():
-        lines.append(f"• <b>จุด Options:</b> {book.walls_line()}")
-
-    flow_measured = (
-        f"ต่างชาติ <b>{foreign_net:+,}</b> · กองทุน <b>{inst_net:+,}</b> · "
-        f"รายย่อย <b>{local_net:+,}</b>"
-    )
-    if total_oi:
-        flow_measured += f" · OI รวมทุกซีรีส์ {total_oi:,} ({oi_note})"
-    lines.append(f"• <b>ยอดซื้อขาย:</b> {flow_measured}")
-
-    for extra in (rv_line, profile_line, late_line):
-        if extra:
-            lines.append(f"• {extra.strip().lstrip('•').strip()}")
-
-    gamma_cell = {
-        "negative": f"⚡ Negative Gamma — ใต้ Gamma Flip <code>{gamma_flip_val:.1f}</code> <i>(ดีลเลอร์ hedge ตามเทรนด์)</i>",
-        "positive": f"🛡️ Positive Gamma — เหนือ Gamma Flip <code>{gamma_flip_val:.1f}</code> <i>(ดีลเลอร์ช่วยซับแรงเหวี่ยง)</i>",
-        "unknown": "❔ ไม่ทราบโซน Gamma (ไม่พบจุดตัด GEX) — งดใช้ gamma เป็นเหตุผล",
-    }[gamma_mode]
-
-    lines.append("")
-    lines.append(f"• <b>Flow:</b> {flow_emoji} {flow_regime} — <i>{flow_kind_text(flow_kind, oi_confirmed=oi_confirmed)}</i>")
-    lines.append(f"• <b>โซน Gamma:</b> {gamma_cell}")
-
-    lines.append("")
-    lines.append("📌 <b>แผนเทรด (ทำเฉพาะเมื่อเงื่อนไขเกิด)</b>")
-    long_leg = plan_leg(
-        "long", long_entry_lo, long_entry_hi, sl_long, long_targets,
-        style=long_style, emoji="🟢", entry_digits=1, stop_digits=0,
-    )
-    if _has_low_rr("long", long_entry_lo, long_entry_hi, sl_long, long_targets):
-        long_leg += " ⚠️ R:R ต่ำกว่า 1:1"
-    lines.append("  • " + long_leg)
-
-    short_leg = plan_leg(
-        "short", short_entry_lo, short_entry_hi, sl_short, short_targets,
-        style=short_style, emoji="🔴", entry_digits=1, stop_digits=0,
-    )
-    if _has_low_rr("short", short_entry_lo, short_entry_hi, sl_short, short_targets):
-        short_leg += " ⚠️ R:R ต่ำกว่า 1:1"
-    lines.append("  • " + short_leg)
-
-    lines.append(f"  • 💡 <b>โหมด:</b> {central}")
-    lines.append(f"  • ⛔ <b>ไม่เทรดเมื่อ:</b> {no_trade}")
+    if gamma_mode == "negative":
+        lines.append(f"<b>ทิศทางหลัก:</b> ตลาดอยู่โซนตามเทรนด์ (ต่ำกว่าจุดเปลี่ยน <b>{gamma_flip_val:.1f}</b>)")
+        if upper_1sd is not None:
+            lines.append(f"• <b>ฝั่งขึ้น:</b> รอทะลุ <b>{upper_1sd:.1f}</b> แล้วตามซื้อ → เป้าหมาย <b>{res_2:.0f}</b>")
+        if lower_1sd is not None:
+            lines.append(f"• <b>ฝั่งลง:</b> รอหลุด <b>{lower_1sd:.1f}</b> แล้วตามขาย → เป้าหมาย <b>{sup_2:.0f}</b>")
+        lines.append("")
+        lines.append("<b>แผนรอง (ดักสวนแนวรับ-ต้าน ใช้เงินครึ่งเดียว):</b>")
+        lines.append(long_leg)
+        lines.append(short_leg)
+        no_trade = (
+            f"หากราคาวิ่งแคบกว่า <b>{0.5 * expected_move_1d:.1f} จุด</b> ในกรอบ {sup_1:.0f}–{res_1:.0f}"
+            if expected_move_1d is not None else f"หากราคาแกว่งแคบในกรอบ {sup_1:.0f}–{res_1:.0f}"
+        )
+    elif gamma_mode == "positive":
+        lines.append(f"<b>ทิศทางหลัก:</b> ตลาดอยู่โซนแกว่งในกรอบ (เหนือจุดเปลี่ยน <b>{gamma_flip_val:.1f}</b>) — เน้นซื้อแนวรับ ขายแนวต้าน")
+        lines.append(long_leg)
+        lines.append(short_leg)
+        lines.append(f"• <b>ถ้าหลุดกรอบ:</b> ทะลุ <b>{res_2:.0f}</b> หรือหลุด <b>{sup_2:.0f}</b> ให้หยุดดักสวนแล้วตามทิศ")
+        no_trade = f"ราคาเปิดกระโดดเกิน {res_1:.0f} หรือหลุด {sup_1:.0f} ตั้งแต่เช้า"
+    else:
+        lines.append("<b>ทิศทางหลัก:</b> ยังไม่ทราบโซนตลาด — ลดขนาดเงินลงทุนและรอยืนยันที่แนวรับ-ต้าน")
+        lines.append(long_leg)
+        lines.append(short_leg)
+        no_trade = "ไม่มีสัญญาณยืนยันที่แนวรับ-ต้าน"
 
     watch = []
-    if gamma_mode != "unknown":
-        watch.append(f"ปิด{'เหนือ' if gamma_mode == 'negative' else 'ใต้'} <code>{gamma_flip_val:.1f}</code> (gamma เปลี่ยนโซน)")
+    if gamma_mode == "negative":
+        watch.append(f"ราคาปิดเหนือ <b>{gamma_flip_val:.1f}</b> (ตลาดจะเปลี่ยนเป็นแกว่งในกรอบ)")
+    elif gamma_mode == "positive":
+        watch.append(f"ราคาปิดต่ำกว่า <b>{gamma_flip_val:.1f}</b> (ตลาดจะเปลี่ยนเป็นโซนตามเทรนด์)")
     if oi_base and oi_share is not None and not oi_confirmed:
-        watch.append(f"OI เปลี่ยนเกิน {oi_threshold_pct:.1f}% ของ OI (วันนี้ {oi_share:.3f}%)")
-    watch.append(f"หลุด <code>{sup_2:.0f}</code> หรือทะลุ <code>{res_2:.0f}</code> (กรอบเดิมพัง)")
-    lines.append("")
-    lines.append(f"👀 <b>จุดเปลี่ยนมุมมอง:</b> {' · '.join(watch)}")
+        watch.append(f"สถานะสัญญาคงค้างเปลี่ยนเกิน {oi_threshold_pct:.1f}% (วันนี้ {oi_share:.3f}%)")
+    watch.append(f"หลุดกรอบ <b>{sup_2:.0f}–{res_2:.0f}</b>")
 
+    lines.extend([
+        "",
+        "<b>เงื่อนไขหยุด/เปลี่ยนแผน:</b>",
+        f"• <b>งดเทรด:</b> {no_trade}",
+        f"• <b>เปลี่ยนแผน:</b> {' หรือ '.join(watch)}",
+    ])
+
+    # ---------------------------------------------------------------- Part 2: Supporting Context
+    lines.extend(["", "<b>━━━ ข้อมูลประกอบ ━━━</b>"])
+    lines.append(f"• <b>แนวต้าน:</b> {res_1:.0f}, {res_2:.0f} (ต้านออปชัน {call_wall:.0f})")
+    lines.append(f"• <b>แนวรับ:</b> {sup_1:.0f}, {sup_2:.0f} (รับออปชัน {put_wall:.0f}) · จุดสมดุลออปชัน {max_pain:.0f}")
+    _flow_thai_map = {
+        "New Long Build-up": "เปิดสถานะซื้อใหม่",
+        "New Short Build-up": "เปิดสถานะขายใหม่",
+        "Short Covering": "ซื้อคืนปิดสถานะขาย",
+        "Long Liquidation": "ขายปิดสถานะซื้อ",
+        "Neutral / Rebalancing": "ซื้อขายสลับฝั่ง",
+    }
+    _flow_label = _flow_thai_map.get(flow_regime, flow_regime)
+    lines.append(
+        f"• <b>แรงซื้อขายรายใหญ่:</b> {flow_emoji} {_flow_label} — {flow_kind_text(flow_kind, oi_confirmed=oi_confirmed)} "
+        f"(ต่างชาติ {foreign_net:+,} · กองทุน {inst_net:+,} · รายย่อย {local_net:+,})"
+    )
+    if total_oi:
+        oi_pct_txt = f" หรือ {oi_share:.2f}%" if oi_share is not None else ""
+        lines.append(f"• <b>สถานะสัญญาคงค้างรวม:</b> {total_oi:,} สัญญา ({delta_oi:+,} สัญญา{oi_pct_txt})")
+
+    if next_series_info:
+        ns = next_series_info.get("series", "")
+        n_sett = next_series_info.get("settlement")
+        n_spread = next_series_info.get("spread")
+        n_oi_pct = next_series_info.get("oi_pct")
+        if ns and n_sett is not None:
+            details = []
+            if n_spread is not None:
+                diff_lbl = "แพงกว่า" if n_spread > 0 else ("ถูกกว่า" if n_spread < 0 else "เท่ากับ")
+                details.append(f"{diff_lbl}ซีรีส์ปัจจุบัน {abs(n_spread):.1f} จุด")
+            if n_oi_pct is not None:
+                details.append(f"ถือครอง {n_oi_pct:.0f}% ของทั้งหมด")
+            detail_str = f" ({' · '.join(details)})" if details else ""
+            lines.append(f"• <b>ซีรีส์ถัดไป ({ns}):</b> ปิด {n_sett:.1f}{detail_str}")
+
+    if rv_context:
+        lines.append(f"• <b>ความผันผวน:</b> {rv_context}")
+    else:
+        lines.append(f"• <b>ความผันผวนคาดการณ์:</b> {iv_text}")
+    if profile_context:
+        lines.append(f"• {profile_context}")
+    if late_context:
+        lines.append(f"• {late_context}")
     if pending:
-        lines.append(f"⏳ <b>ยังไม่พร้อม:</b> {' · '.join(pending)}")
+        lines.append(f"• <b>ยังไม่พร้อม:</b> {' · '.join(pending)}")
+    lines.append('<a href="https://met37818-stack.github.io/tfex-quant-analytics/">เปิดดูกราฟละเอียดใน Dashboard</a>')
 
-    lines.append('🌐 <b>กราฟละเอียด:</b> <a href="https://met37818-stack.github.io/tfex-quant-analytics/">เปิด Dashboard</a>')
     msg = "\n".join(lines)
     if len(msg) > TELEGRAM_LIMIT:
         keep = max(0, TELEGRAM_LIMIT - len(TRUNCATION_NOTICE) - 1)
@@ -1750,13 +1768,13 @@ def generate_thai_trading_playbook(
 
 def flow_kind_text(kind: str, oi_confirmed: bool = False) -> str:
     if kind == "trend" and oi_confirmed:
-        return "เปิดสถานะใหม่ตามทิศ — ยืนยันด้วย OI เปลี่ยนเกินเกณฑ์แล้ว"
+        return "เปิดสถานะใหม่ตามทิศ (ยืนยันด้วยสัญญาคงค้างแล้ว)"
     return {
-        "trend": "เปิดสถานะใหม่ตามทิศ — ใช้ได้เฉพาะเมื่อ OI เปลี่ยนเกินเกณฑ์",
-        "reduce": "ปิดสถานะเดิม — สัญญาณอ่อนกว่าเปิดใหม่ ใช้ประกอบเท่านั้น",
-        "range": "ไม่ชี้นำ — ใช้ระดับราคา/OI เป็นหลัก",
-        "neutral": "ไม่ชี้นำ — ใช้ระดับราคา/OI เป็นหลัก",
-    }.get(kind, "ไม่ชี้นำ")
+        "trend": "เปิดสถานะใหม่ตามทิศ (รอสัญญาคงค้างยืนยัน)",
+        "reduce": "ปิดสถานะเดิม (สัญญาณอ่อน ใช้ประกอบเท่านั้น)",
+        "range": "ไม่ชี้นำทิศทาง (ใช้แนวรับ-ต้านเป็นหลัก)",
+        "neutral": "ไม่ชี้นำทิศทาง (ใช้แนวรับ-ต้านเป็นหลัก)",
+    }.get(kind, "ไม่ชี้นำทิศทาง")
 
 
 # ==============================================================================
@@ -2302,7 +2320,7 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         # S5: --test ต้องเป็น smoke test จริง ไม่ใช่แค่พิมพ์ demo
         # ตรวจว่าผลลัพธ์ที่ประกอบขึ้นมีส่วนสำคัญครบ ถ้าไม่ครบให้ fail (exit 1)
         # เพื่อให้ job ใน CI จับ regression ของ formatter ได้
-        required_sections = ["Gamma Flip", "Max Pain", "Stop Loss"]
+        required_sections = ["สรุปแผนเทรด", "จุดสมดุลออปชัน", "ตัดขาดทุน"]
         missing = [sec for sec in required_sections if sec.lower() not in telegram_text.lower()]
         if missing:
             print(f"[TEST] FAILED: telegram output missing sections: {missing}")
@@ -2384,6 +2402,18 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     front_series = quarterly_series[0]
     next_series = quarterly_series[1] if len(quarterly_series) > 1 else quarterly_series[0]
     futures_ref = futures_dict[front_series]["settlement"]
+    next_series_info = None
+    if next_series != front_series and next_series in futures_dict:
+        _next_sett = futures_dict[next_series]["settlement"]
+        _next_oi = futures_dict[next_series]["oi"]
+        _comb_oi = futures_dict[front_series]["oi"] + _next_oi
+        next_series_info = {
+            "series": next_series,
+            "settlement": _next_sett,
+            "spread": _next_sett - futures_ref,
+            "oi": _next_oi,
+            "oi_pct": (_next_oi / _comb_oi * 100.0) if _comb_oi > 0 else None,
+        }
     print(f"[STRUCTURE] Front Quarter Series: {front_series} (Settlement: {futures_ref:.1f}, OI: {futures_dict[front_series]['oi']:,})")
     print(f"[STRUCTURE] Next Quarter Series : {next_series} (Settlement: {futures_dict[next_series]['settlement']:.1f}, OI: {futures_dict[next_series]['oi']:,})")
 
@@ -2889,6 +2919,7 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         greeks_edge=greeks_edge,
         total_oi=tot_oi_0,
         total_oi_prev=tot_oi_prev,
+        next_series_info=next_series_info,
     )
 
     # 10. Dispatch to Telegram (before DB log commit so failed alerts are retried)
