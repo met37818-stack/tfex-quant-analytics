@@ -90,7 +90,7 @@ class TestMediumFixes(unittest.TestCase):
         seen_prev_sql = []
 
         def rv_sql(url, tok, sql, args=None):
-            if "captured_at_bkk < ?" in sql:
+            if "ORDER BY captured_at_bkk DESC LIMIT 1" in sql:
                 seen_prev_sql.append((" ".join(sql.split()), args))
                 return (["last"], [[919.5]])
             return (["captured_at_bkk", "last"], ticks)
