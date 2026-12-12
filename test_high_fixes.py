@@ -151,7 +151,7 @@ class TestHighFixes(unittest.TestCase):
             if "INSERT INTO daily_realized_vol" in sql:
                 upserted.append(args)
                 return ([], [])
-            if "captured_at_bkk < ?" in sql:
+            if "ORDER BY captured_at_bkk DESC LIMIT 1" in sql:
                 return (["last"], [[919.5]])
             return (["captured_at_bkk", "last"], fifteen_ticks)
 
@@ -196,7 +196,7 @@ class TestHighFixes(unittest.TestCase):
         def fail_upsert_sql(url, tok, sql, args=None):
             if "INSERT INTO daily_realized_vol" in sql:
                 raise RuntimeError("upsert failed")
-            if "captured_at_bkk < ?" in sql:
+            if "ORDER BY captured_at_bkk DESC LIMIT 1" in sql:
                 return (["last"], [[919.5]])
             return (["captured_at_bkk", "last"], ticks)
 

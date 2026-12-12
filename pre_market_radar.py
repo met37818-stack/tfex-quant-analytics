@@ -1017,13 +1017,15 @@ def compute_intraday_rv(
 
     try:
         # 1. Fetch 1-minute futures bars for the given trade_date
+        day_start = trade_date
+        day_end = (datetime.date.fromisoformat(trade_date) + datetime.timedelta(days=1)).isoformat()
         sql_fut = """
         SELECT captured_at_bkk, last 
         FROM futures_snapshots 
-        WHERE symbol = ? AND captured_at_bkk LIKE ? AND last IS NOT NULL AND last > 0 
+        WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? AND last IS NOT NULL AND last > 0 
         ORDER BY captured_at_bkk ASC;
         """
-        _, rows_fut = execute_turso_sql(pipeline_url, auth_token, sql_fut, [front_series, f"{trade_date}%"])
+        _, rows_fut = execute_turso_sql(pipeline_url, auth_token, sql_fut, [front_series, day_start, day_end])
         observed_buckets = _extract_observed_1min_buckets(rows_fut, trade_date)
         bar_count = len(observed_buckets)
         if bar_count < 10:
@@ -1154,13 +1156,14 @@ def compute_volume_profile(
         max_date = sorted_counts[-1][0]
 
         # 2. Fetch 1-minute records across these dates
+        max_date_end = (datetime.date.fromisoformat(max_date) + datetime.timedelta(days=1)).isoformat()
         sql_bars = """
         SELECT captured_at_bkk, last, volume 
         FROM futures_snapshots 
-        WHERE symbol = ? AND SUBSTR(captured_at_bkk, 1, 10) >= ? AND SUBSTR(captured_at_bkk, 1, 10) <= ?
+        WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ?
         ORDER BY captured_at_bkk ASC;
         """
-        _, rows_bars = execute_turso_sql(pipeline_url, auth_token, sql_bars, [front_series, min_date, max_date])
+        _, rows_bars = execute_turso_sql(pipeline_url, auth_token, sql_bars, [front_series, min_date, max_date_end])
 
         if not rows_bars or len(rows_bars) < 10:
             return {
