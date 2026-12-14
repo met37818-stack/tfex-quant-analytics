@@ -17,6 +17,7 @@ Generates:
 
 import os
 import sys
+import json
 import math
 import time
 import datetime
@@ -105,6 +106,36 @@ def init_analytics_tables(pipeline_url: str, auth_token: str):
     );
     """
     execute_turso_sql(pipeline_url, auth_token, ddl_rv)
+
+    ddl_vp = """
+    CREATE TABLE IF NOT EXISTS daily_futures_volume_profile (
+        trade_date TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        bar_count INTEGER NOT NULL,
+        max_captured_at_bkk TEXT NOT NULL,
+        fingerprint TEXT,
+        profile_json TEXT NOT NULL,
+        updated_at_bkk TEXT,
+        PRIMARY KEY (trade_date, symbol)
+    );
+    """
+    execute_turso_sql(pipeline_url, auth_token, ddl_vp)
+
+    # Migrate existing daily_futures_volume_profile tables that predate the fingerprint column
+    try:
+        _, vp_cols = execute_turso_sql(
+            pipeline_url, auth_token, "PRAGMA table_info(daily_futures_volume_profile);"
+        )
+        existing_vp_cols = {str(r[1]) for r in vp_cols if len(r) >= 2 and r[1] is not None}
+        if existing_vp_cols and "fingerprint" not in existing_vp_cols:
+            execute_turso_sql(
+                pipeline_url,
+                auth_token,
+                "ALTER TABLE daily_futures_volume_profile ADD COLUMN fingerprint TEXT;",
+            )
+    except Exception as e:
+        if "duplicate column" not in str(e).lower():
+            raise
 
 # ==============================================================================
 # QUANT & DERIVATIVES MATHEMATICS (BLACK-76 & GREEKS)
@@ -729,7 +760,8 @@ def analyze_options_footprint(
     futures_ref_tprev: float,
     T_front_t0: float,
     T_front_tprev: float,
-    r_rf: float
+    r_rf: float,
+    front_opts_t0_df: Optional[pd.DataFrame] = None,
 ) -> dict:
     """
     Pairs Foreign Call/Put flow with strike-level delta OI and delta IV
@@ -753,13 +785,20 @@ def analyze_options_footprint(
             elif "Put" in cat:
                 f_put_net += val
 
-        # 2. Fetch Options Series at T_0 and T_-1 for front_series
+        # 2. Fetch Options Series at T_0 (reuse in-memory front_opts when supplied) and T_-1 for front_series
         sql_opts = """
         SELECT option_type, strike, settlement_price, oi
         FROM eod_options_series 
         WHERE trade_date = ? AND (series = ? OR symbol LIKE ?);
         """
-        _, rows_o0 = execute_turso_sql(pipeline_url, auth_token, sql_opts, [t_0, front_series, f"{front_series}%"])
+        if front_opts_t0_df is not None:
+            rows_o0 = [
+                (r["option_type"], r["strike"], r["settlement_price"], r["oi"])
+                for _, r in front_opts_t0_df.iterrows()
+                if r["option_type"] is not None and r["strike"] is not None
+            ]
+        else:
+            _, rows_o0 = execute_turso_sql(pipeline_url, auth_token, sql_opts, [t_0, front_series, f"{front_series}%"])
         _, rows_oprev = execute_turso_sql(pipeline_url, auth_token, sql_opts, [t_minus_1, front_series, f"{front_series}%"])
 
         prev_map = {}
@@ -1004,7 +1043,8 @@ def compute_intraday_rv(
     auth_token: str,
     trade_date: str,
     front_series: str,
-    atm_iv: float
+    atm_iv: float,
+    t0_bars: Optional[List[Any]] = None,
 ) -> dict:
     """
     Fetches 1-minute candlestick data from Turso (futures_snapshots / spot_snapshots),
@@ -1016,16 +1056,19 @@ def compute_intraday_rv(
     updated_at_bkk = now_bkk.strftime("%Y-%m-%d %H:%M:%S")
 
     try:
-        # 1. Fetch 1-minute futures bars for the given trade_date
-        day_start = trade_date
-        day_end = (datetime.date.fromisoformat(trade_date) + datetime.timedelta(days=1)).isoformat()
-        sql_fut = """
-        SELECT captured_at_bkk, last 
-        FROM futures_snapshots 
-        WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? AND last IS NOT NULL AND last > 0 
-        ORDER BY captured_at_bkk ASC;
-        """
-        _, rows_fut = execute_turso_sql(pipeline_url, auth_token, sql_fut, [front_series, day_start, day_end])
+        # 1. Fetch 1-minute futures bars for the given trade_date (or reuse in-run t0_bars)
+        if t0_bars is not None:
+            rows_fut = t0_bars
+        else:
+            day_start = trade_date
+            day_end = (datetime.date.fromisoformat(trade_date) + datetime.timedelta(days=1)).isoformat()
+            sql_fut = """
+            SELECT captured_at_bkk, last 
+            FROM futures_snapshots 
+            WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? AND last IS NOT NULL AND last > 0 
+            ORDER BY captured_at_bkk ASC;
+            """
+            _, rows_fut = execute_turso_sql(pipeline_url, auth_token, sql_fut, [front_series, day_start, day_end])
         observed_buckets = _extract_observed_1min_buckets(rows_fut, trade_date)
         bar_count = len(observed_buckets)
         if bar_count < 10:
@@ -1110,6 +1153,36 @@ def compute_intraday_rv(
         "vol_regime_desc": vol_regime_desc
     }
 
+def _aggregate_volume_profile_day(day_rows: List[Any]) -> Dict[float, float]:
+    """Aggregates one trading day's (captured_at_bkk, last, volume) rows into 0.1-pt buckets."""
+    daily_vol: Dict[float, float] = {}
+    prev_vol = None
+    for r in day_rows:
+        if r[2] is None:
+            continue
+        px = float(r[1]) if r[1] is not None else 0.0
+        tot_v = float(r[2])
+        if px <= 0:
+            continue
+        if prev_vol is None:
+            delta_v = max(0.0, tot_v)
+        elif tot_v >= prev_vol:
+            delta_v = tot_v - prev_vol
+        else:
+            delta_v = 0.0
+        prev_vol = tot_v
+        # S3: SET50 futures tick = 0.1 point. Bucketing at 1.0 point collapsed
+        # distinct price levels and made POC/VAH/VAL 10x coarser than the tick.
+        k = round(round(px / VOLUME_PROFILE_BUCKET) * VOLUME_PROFILE_BUCKET, 1)
+        daily_vol[k] = daily_vol.get(k, 0.0) + max(0.0, delta_v)
+    return daily_vol
+
+
+def _format_vp_fingerprint(sum_vol: Any, sum_last: Any) -> str:
+    """Format a deterministic per-day fingerprint from SUM(volume) and SUM(last)."""
+    return f"{float(sum_vol or 0.0):.6f}|{float(sum_last or 0.0):.6f}"
+
+
 def compute_volume_profile(
     pipeline_url: str,
     auth_token: str,
@@ -1119,7 +1192,8 @@ def compute_volume_profile(
     call_wall: float,
     put_wall: float,
     max_pain: float,
-    lookback_days: int = 20
+    lookback_days: int = 20,
+    t0_bars: Optional[List[Any]] = None,
 ) -> dict:
     """
     Computes rolling up to 20-day Intraday Volume Profile for front quarter futures,
@@ -1127,16 +1201,25 @@ def compute_volume_profile(
     Cross-checks POC/VAH/VAL with Options Walls and Max Pain for Confluence Zones.
     """
     try:
-        # 1. Fetch available trade dates and bar counts in futures_snapshots (up to lookback_days)
+        # 1. Fetch available trade dates and bar counts in futures_snapshots (bounded to 45 calendar days)
+        lookback_start = (datetime.date.fromisoformat(target_date) - datetime.timedelta(days=45)).isoformat()
         sql_counts = """
-        SELECT SUBSTR(captured_at_bkk, 1, 10) as dt, COUNT(DISTINCT SUBSTR(captured_at_bkk, 1, 16)) as cnt 
+        SELECT SUBSTR(captured_at_bkk, 1, 10) as dt,
+               COUNT(DISTINCT SUBSTR(captured_at_bkk, 1, 16)) as cnt,
+               COUNT(*) as raw_count,
+               MAX(captured_at_bkk) as max_ts,
+               SUM(COALESCE(volume, 0)) as sum_vol,
+               SUM(COALESCE(last, 0)) as sum_last
         FROM futures_snapshots 
-        WHERE captured_at_bkk <= ? AND symbol = ?
+        WHERE captured_at_bkk >= ? AND captured_at_bkk <= ? AND symbol = ?
         GROUP BY dt
         ORDER BY dt DESC 
         LIMIT ?;
         """
-        _, rows_counts = execute_turso_sql(pipeline_url, auth_token, sql_counts, [f"{target_date} 23:59:59", front_series, lookback_days])
+        _, rows_counts = execute_turso_sql(
+            pipeline_url, auth_token, sql_counts,
+            [lookback_start, f"{target_date} 23:59:59", front_series, lookback_days],
+        )
 
         warmup_days = len(rows_counts)
         valid_days = len([r for r in rows_counts if int(r[1] or 0) >= 310])
@@ -1151,21 +1234,127 @@ def compute_volume_profile(
                 "confluence_text": "[NO INTRADAY VOLUME DATA]"
             }
 
-        sorted_counts = sorted(rows_counts, key=lambda x: x[0])
-        min_date = sorted_counts[0][0]
-        max_date = sorted_counts[-1][0]
+        sorted_counts = sorted(rows_counts, key=lambda x: str(x[0]))
+        day_meta: List[Tuple[str, Optional[int], Optional[str], Optional[str]]] = []
+        for r in sorted_counts:
+            dt = str(r[0])
+            raw_cnt = int(r[2]) if len(r) >= 4 and r[2] is not None else None
+            max_ts = str(r[3]) if len(r) >= 4 and r[3] is not None else None
+            fp = _format_vp_fingerprint(r[4], r[5]) if len(r) >= 6 else None
+            day_meta.append((dt, raw_cnt, max_ts, fp))
 
-        # 2. Fetch 1-minute records across these dates
-        max_date_end = (datetime.date.fromisoformat(max_date) + datetime.timedelta(days=1)).isoformat()
-        sql_bars = """
-        SELECT captured_at_bkk, last, volume 
-        FROM futures_snapshots 
-        WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ?
-        ORDER BY captured_at_bkk ASC;
-        """
-        _, rows_bars = execute_turso_sql(pipeline_url, auth_token, sql_bars, [front_series, min_date, max_date_end])
+        # 2. Check cached daily histograms for prior days (never trust cached t_0)
+        prior_dates = [dt for dt, _, _, _ in day_meta if dt != target_date]
+        cached_profiles: Dict[str, Tuple[int, str, Dict[float, float], Optional[str]]] = {}
+        if prior_dates:
+            sql_cache = """
+            SELECT trade_date, bar_count, max_captured_at_bkk, profile_json, fingerprint
+            FROM daily_futures_volume_profile
+            WHERE symbol = ? AND trade_date >= ? AND trade_date < ?;
+            """
+            try:
+                _, cache_rows = execute_turso_sql(
+                    pipeline_url, auth_token, sql_cache,
+                    [front_series, prior_dates[0], target_date],
+                )
+            except Exception as cache_err:
+                if "no such column" in str(cache_err).lower():
+                    cache_rows = []
+                else:
+                    raise
+            for cr in cache_rows:
+                if not cr or len(cr) < 4 or cr[0] is None or cr[1] is None or cr[2] is None or cr[3] is None:
+                    continue
+                try:
+                    parsed = json.loads(str(cr[3]))
+                    if isinstance(parsed, dict):
+                        prof = {round(float(k), 1): float(v) for k, v in parsed.items()}
+                        cached_fp = str(cr[4]) if len(cr) >= 5 and cr[4] is not None else None
+                        cached_profiles[str(cr[0])] = (int(cr[1]), str(cr[2]), prof, cached_fp)
+                except (ValueError, TypeError):
+                    continue
 
-        if not rows_bars or len(rows_bars) < 10:
+        # 3. Partition into cache hits, in-run t0_bars, and missed/stale days to fetch
+        vol_by_price: Dict[float, float] = {}
+        dates_to_fetch: List[str] = []
+        meta_by_day = {dt: (raw_cnt, max_ts, fp) for dt, raw_cnt, max_ts, fp in day_meta}
+        to_upsert: List[Tuple[str, int, str, Optional[str], Dict[float, float]]] = []
+        total_bar_rows = 0
+
+        for dt, raw_cnt, max_ts, fp in day_meta:
+            if dt == target_date:
+                if t0_bars is not None:
+                    total_bar_rows += len(t0_bars)
+                    daily_prof = _aggregate_volume_profile_day(t0_bars)
+                    for k, v in daily_prof.items():
+                        vol_by_price[k] = vol_by_price.get(k, 0.0) + v
+                    if raw_cnt is not None and max_ts is not None:
+                        t0_fp = fp if fp is not None else _format_vp_fingerprint(
+                            sum(float(b[2] or 0.0) for b in t0_bars),
+                            sum(float(b[1] or 0.0) for b in t0_bars),
+                        )
+                        to_upsert.append((dt, raw_cnt, max_ts, t0_fp, daily_prof))
+                else:
+                    dates_to_fetch.append(dt)
+            else:
+                cached = cached_profiles.get(dt)
+                fp_matches = (fp is None) or (cached is not None and cached[3] == fp)
+                if (
+                    cached is not None
+                    and raw_cnt is not None
+                    and max_ts is not None
+                    and cached[0] == raw_cnt
+                    and cached[1] == max_ts
+                    and fp_matches
+                ):
+                    total_bar_rows += raw_cnt
+                    for k, v in cached[2].items():
+                        vol_by_price[k] = vol_by_price.get(k, 0.0) + v
+                else:
+                    dates_to_fetch.append(dt)
+
+        # 4. Fetch full 1-minute rows ONLY for cache-missed / stale / uncached t_0 days
+        if dates_to_fetch:
+            ranges: List[Tuple[str, str]] = []
+            for dt in dates_to_fetch:
+                d_next = (datetime.date.fromisoformat(dt) + datetime.timedelta(days=1)).isoformat()
+                if ranges and ranges[-1][1] == dt:
+                    ranges[-1] = (ranges[-1][0], d_next)
+                else:
+                    ranges.append((dt, d_next))
+
+            range_clauses = " OR ".join(["(captured_at_bkk >= ? AND captured_at_bkk < ?)"] * len(ranges))
+            sql_bars = f"""
+            SELECT captured_at_bkk, last, volume 
+            FROM futures_snapshots 
+            WHERE symbol = ? AND ({range_clauses})
+            ORDER BY captured_at_bkk ASC;
+            """
+            bar_params: List[Any] = [front_series]
+            for r_start, r_end in ranges:
+                bar_params.extend([r_start, r_end])
+            _, rows_bars = execute_turso_sql(pipeline_url, auth_token, sql_bars, bar_params)
+
+            if rows_bars:
+                total_bar_rows += len(rows_bars)
+                bars_by_day: Dict[str, List[Any]] = {}
+                for r in rows_bars:
+                    bars_by_day.setdefault(str(r[0])[:10], []).append(r)
+
+                for dt in dates_to_fetch:
+                    day_rows = bars_by_day.get(dt, [])
+                    daily_prof = _aggregate_volume_profile_day(day_rows)
+                    for k, v in daily_prof.items():
+                        vol_by_price[k] = vol_by_price.get(k, 0.0) + v
+                    raw_cnt, max_ts, fp = meta_by_day[dt]
+                    if raw_cnt is not None and max_ts is not None and day_rows:
+                        day_fp = fp if fp is not None else _format_vp_fingerprint(
+                            sum(float(b[2] or 0.0) for b in day_rows),
+                            sum(float(b[1] or 0.0) for b in day_rows),
+                        )
+                        to_upsert.append((dt, raw_cnt, max_ts, day_fp, daily_prof))
+
+        if total_bar_rows < 10:
             return {
                 "poc": None,
                 "vah": None,
@@ -1175,37 +1364,26 @@ def compute_volume_profile(
                 "confluence_text": "[NO INTRADAY VOLUME DATA]"
             }
 
-        # 3. Aggregate volume by price
-        vol_by_price = {}
-        prev_vol = None
-        prev_day = None
-
-        for r in rows_bars:
-            if r[2] is None:
-                continue
-            ts = str(r[0])
-            day_str = ts[:10]
-            px = float(r[1]) if r[1] is not None else 0.0
-            tot_v = float(r[2])
-
-            if px <= 0:
-                continue
-
-            if prev_day != day_str:
-                prev_day = day_str
-                delta_v = max(0.0, tot_v)
-                prev_vol = tot_v
-            else:
-                if prev_vol is not None and tot_v >= prev_vol:
-                    delta_v = tot_v - prev_vol
-                else:
-                    delta_v = 0.0
-                prev_vol = tot_v
-
-            # S3: SET50 futures tick = 0.1 point. Bucketing at 1.0 point collapsed
-            # distinct price levels and made POC/VAH/VAL 10x coarser than the tick.
-            k = round(round(px / VOLUME_PROFILE_BUCKET) * VOLUME_PROFILE_BUCKET, 1)
-            vol_by_price[k] = vol_by_price.get(k, 0.0) + max(0.0, delta_v)
+        # 5. Persist newly computed / refreshed daily histograms
+        if to_upsert:
+            updated_at_bkk = datetime.datetime.now(BKK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            placeholders = ", ".join(["(?, ?, ?, ?, ?, ?, ?)"] * len(to_upsert))
+            upsert_vp_sql = f"""
+            INSERT INTO daily_futures_volume_profile (
+                trade_date, symbol, bar_count, max_captured_at_bkk, fingerprint, profile_json, updated_at_bkk
+            ) VALUES {placeholders}
+            ON CONFLICT(trade_date, symbol) DO UPDATE SET
+                bar_count = excluded.bar_count,
+                max_captured_at_bkk = excluded.max_captured_at_bkk,
+                fingerprint = excluded.fingerprint,
+                profile_json = excluded.profile_json,
+                updated_at_bkk = excluded.updated_at_bkk;
+            """
+            upsert_params: List[Any] = []
+            for dt, raw_cnt, max_ts_val, fp_val, daily_prof in to_upsert:
+                prof_json = json.dumps({str(k): v for k, v in sorted(daily_prof.items())}, separators=(",", ":"))
+                upsert_params.extend([dt, front_series, raw_cnt, max_ts_val, fp_val, prof_json, updated_at_bkk])
+            execute_turso_sql(pipeline_url, auth_token, upsert_vp_sql, upsert_params)
 
         total_v = sum(vol_by_price.values()) if vol_by_price else 0.0
         if not vol_by_price or total_v <= 0:
@@ -1293,7 +1471,8 @@ def analyze_late_session_flow(
     auth_token: str,
     trade_date: str,
     front_series: str,
-    foreign_net: int
+    foreign_net: int,
+    t0_bars: Optional[List[Any]] = None,
 ) -> dict:
     """
     Examines the last 25 minutes (16:30 - 16:55) of trading on trade_date.
@@ -1304,13 +1483,20 @@ def analyze_late_session_flow(
         start_ts = f"{trade_date} 16:30:00"
         end_ts = f"{trade_date} 16:55:00"
 
-        sql_fut = """
-        SELECT captured_at_bkk, last 
-        FROM futures_snapshots 
-        WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk <= ? AND last IS NOT NULL AND last > 0 
-        ORDER BY captured_at_bkk ASC;
-        """
-        _, rows_fut = execute_turso_sql(pipeline_url, auth_token, sql_fut, [front_series, start_ts, end_ts])
+        if t0_bars is not None:
+            rows_fut = [
+                r for r in t0_bars
+                if start_ts <= str(r[0]) <= end_ts and r[1] is not None and float(r[1]) > 0
+            ]
+            rows_fut.sort(key=lambda r: str(r[0]))
+        else:
+            sql_fut = """
+            SELECT captured_at_bkk, last 
+            FROM futures_snapshots 
+            WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk <= ? AND last IS NOT NULL AND last > 0 
+            ORDER BY captured_at_bkk ASC;
+            """
+            _, rows_fut = execute_turso_sql(pipeline_url, auth_token, sql_fut, [front_series, start_ts, end_ts])
 
         sql_spot = """
         SELECT captured_at_bkk, last 
@@ -2347,24 +2533,34 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
 
     pipeline_url = normalize_turso_url(turso_url)
 
-    # 2. Initialize Analytics Tables
-    init_analytics_tables(pipeline_url, turso_token)
-
-    # 3. Data-Driven Holiday & Duplicate Guard
+    # 2. Data-Driven Holiday & Duplicate Guard & Session Discovery
     print("[GUARD] Checking latest trading date in Turso database...")
-    _, max_date_rows = execute_turso_sql(pipeline_url, turso_token, "SELECT MAX(trade_date) FROM eod_futures_series;")
-    if not max_date_rows or not max_date_rows[0][0]:
+    _, date_rows = execute_turso_sql(
+        pipeline_url, turso_token,
+        "SELECT DISTINCT trade_date FROM eod_futures_series ORDER BY trade_date DESC LIMIT 2;"
+    )
+    if not date_rows or not date_rows[0][0]:
         print("[ERROR] No data found in eod_futures_series table.")
         sys.exit(1)
 
-    latest_trade_date = max_date_rows[0][0]
+    latest_trade_date = date_rows[0][0]
+    t_0 = latest_trade_date
+    t_minus_1 = date_rows[1][0] if len(date_rows) > 1 else t_0
     print(f"[GUARD] Latest recorded EOD session: {latest_trade_date}")
 
-    _, log_rows = execute_turso_sql(
-        pipeline_url, turso_token,
-        "SELECT sent_at_bkk FROM analytics_premarket_log WHERE trade_date = ?;",
-        [latest_trade_date]
-    )
+    log_rows = []
+    try:
+        _, log_rows = execute_turso_sql(
+            pipeline_url, turso_token,
+            "SELECT sent_at_bkk FROM analytics_premarket_log WHERE trade_date = ?;",
+            [latest_trade_date]
+        )
+    except Exception as e:
+        if "no such table" in str(e).lower():
+            print("[GUARD] analytics_premarket_log table does not exist yet (fresh DB); treating as not yet sent.")
+            log_rows = []
+        else:
+            raise
 
     if log_rows and not force:
         sent_time = log_rows[0][0]
@@ -2372,14 +2568,10 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         print("[GUARD] Halting execution to prevent duplicate notifications during holidays/weekends. (Use --force to override).")
         return
 
-    # 4. Fetch EOD Data for 2 Latest Trading Sessions
-    _, date_rows = execute_turso_sql(
-        pipeline_url, turso_token,
-        "SELECT DISTINCT trade_date FROM eod_futures_series WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 2;",
-        [latest_trade_date]
-    )
-    t_0 = date_rows[0][0]
-    t_minus_1 = date_rows[1][0] if len(date_rows) > 1 else t_0
+    # 3. Initialize Analytics Tables (runs after duplicate guard, before any writes/cache reads)
+    init_analytics_tables(pipeline_url, turso_token)
+
+    # 4. EOD Data for 2 Latest Trading Sessions
     print(f"[DATA] Target Session: T_0 = {t_0} | Benchmark Previous: T_-1 = {t_minus_1}")
 
     # 4.1 Futures Data
@@ -2763,7 +2955,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         futures_ref_tprev=futures_ref_tprev,
         T_front_t0=T_front,
         T_front_tprev=T_front_tprev,
-        r_rf=r_rf
+        r_rf=r_rf,
+        front_opts_t0_df=front_opts,
     )
     _f_call = options_footprint.get("foreign_call_net")
     _f_put = options_footprint.get("foreign_put_net")
@@ -2785,13 +2978,23 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         print(f"[FOOTPRINT] Top Put Expansion : {options_footprint['put_intent']}")
 
     # 7.2 Intraday Warm-up Analytics (Realized Volatility, Volume Profile, Late-Session Flow)
+    # Fetch T_0 futures_snapshots once and share across RV, Volume Profile, and Late-Session Flow.
+    t0_day_start = t_0
+    t0_day_end = (datetime.date.fromisoformat(t_0) + datetime.timedelta(days=1)).isoformat()
+    _, t0_futures_bars = execute_turso_sql(
+        pipeline_url, turso_token,
+        "SELECT captured_at_bkk, last, volume FROM futures_snapshots WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk ASC;",
+        [front_series, t0_day_start, t0_day_end],
+    )
+
     print("[INTRADAY] Computing Annualized Realized Volatility (RV) from 1-min bars...")
     intraday_rv = compute_intraday_rv(
         pipeline_url=pipeline_url,
         auth_token=turso_token,
         trade_date=t_0,
         front_series=front_series,
-        atm_iv=atm_iv
+        atm_iv=atm_iv,
+        t0_bars=t0_futures_bars,
     )
     rv_disp = f"{intraday_rv['rv_annualized']*100:.2f}%" if intraday_rv.get('rv_annualized') is not None else "[INSUFFICIENT DATA]"
     iv_disp = f"{atm_iv*100:.2f}%" if atm_iv is not None else "[UNAVAILABLE]"
@@ -2818,7 +3021,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         call_wall=call_wall,
         put_wall=put_wall,
         max_pain=max_pain,
-        lookback_days=20
+        lookback_days=20,
+        t0_bars=t0_futures_bars,
     )
     if volume_profile.get("poc") is not None and volume_profile.get("vah") is not None and volume_profile.get("val") is not None:
         print(f"[INTRADAY] Volume Profile ({volume_profile['warmup_days']}/20 days): POC={volume_profile['poc']:.0f}, VAH={volume_profile['vah']:.0f}, VAL={volume_profile['val']:.0f}")
@@ -2832,7 +3036,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         auth_token=turso_token,
         trade_date=t_0,
         front_series=front_series,
-        foreign_net=foreign_net
+        foreign_net=foreign_net,
+        t0_bars=t0_futures_bars,
     )
     if (
         late_session.get("has_data")
