@@ -416,6 +416,34 @@ class TestInRunCachingAndGuard(unittest.TestCase):
         self.assertAlmostEqual(late["late_basis_close"], 3.0)
         self.assertAlmostEqual(late["late_basis_delta"], 1.0)
 
+    def test_init_analytics_tables_creates_eod_composite_indexes_and_bounds_fallback(self):
+        seen_sql = []
+
+        def fake_sql(url, tok, sql, args=None):
+            seen_sql.append((sql.strip(), args))
+            if "PRAGMA table_info" in sql:
+                return (["cid", "name"], [(0, "trade_date"), (1, "fingerprint")])
+            if "FROM eod_investor_types" in sql:
+                return (["trade_date", "foreign_net"], [("2026-11-20", 100), ("2026-11-19", -50)])
+            if "WHERE series = ?" in sql:
+                return (["trade_date", "settlement_price"], [("2026-11-20", 920.0)])
+            if "FROM eod_futures_series" in sql:
+                return (["trade_date", "settlement_price", "oi"], [("2026-11-19", 918.0, 50000)])
+            return ([], [])
+
+        with patch.object(pmr, "execute_turso_sql", side_effect=fake_sql):
+            pmr.init_analytics_tables("http://x", "t")
+            res = pmr.analyze_foreign_footprint("http://x", "t", "2026-11-20", "S50Z26", 920.0, lookback_days=60)
+
+        self.assertTrue(any("idx_eod_futures_series_ser_date" in q for q, _ in seen_sql))
+        self.assertTrue(any("idx_eod_investor_types_cat_date" in q for q, _ in seen_sql))
+        fb_calls = [(q, a) for q, a in seen_sql if "ORDER BY trade_date DESC, oi DESC" in q]
+        self.assertEqual(len(fb_calls), 1)
+        self.assertIn("trade_date >= ? AND trade_date <= ?", fb_calls[0][0])
+        self.assertEqual(fb_calls[0][1][0], "2026-11-19")
+        self.assertEqual(fb_calls[0][1][1], "2026-11-20")
+        self.assertEqual(res["history_days"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

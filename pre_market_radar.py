@@ -137,6 +137,17 @@ def init_analytics_tables(pipeline_url: str, auth_token: str):
         if "duplicate column" not in str(e).lower():
             raise
 
+    # Ensure composite indexes on EOD tables exist for bounded lookback queries
+    for idx_sql in (
+        "CREATE INDEX IF NOT EXISTS idx_eod_futures_series_ser_date ON eod_futures_series(series, trade_date);",
+        "CREATE INDEX IF NOT EXISTS idx_eod_investor_types_cat_date ON eod_investor_types(category, trade_date);",
+    ):
+        try:
+            execute_turso_sql(pipeline_url, auth_token, idx_sql)
+        except Exception as e:
+            if "no such table" not in str(e).lower():
+                raise
+
 # ==============================================================================
 # QUANT & DERIVATIVES MATHEMATICS (BLACK-76 & GREEKS)
 # ==============================================================================
@@ -600,15 +611,16 @@ def analyze_foreign_footprint(
         px_dict = {r[0]: float(r[1]) for r in rows_px if r[1] is not None}
 
         # Fallback if front series was not active on older dates in lookback
-        if len(px_dict) < len(rows_inv):
+        if rows_inv and len(px_dict) < len(rows_inv):
+            min_inv_date = min(str(r[0]) for r in rows_inv if r and r[0])
             sql_fb = """
             SELECT trade_date, settlement_price, oi 
             FROM eod_futures_series 
-            WHERE trade_date <= ? AND settlement_price IS NOT NULL 
+            WHERE trade_date >= ? AND trade_date <= ? AND settlement_price IS NOT NULL 
             ORDER BY trade_date DESC, oi DESC 
             LIMIT ?;
             """
-            _, rows_fb = execute_turso_sql(pipeline_url, auth_token, sql_fb, [target_date, lookback_days * 10])
+            _, rows_fb = execute_turso_sql(pipeline_url, auth_token, sql_fb, [min_inv_date, target_date, lookback_days * 10])
             for r in rows_fb:
                 if r[0] not in px_dict and r[1] is not None:
                     px_dict[r[0]] = float(r[1])
