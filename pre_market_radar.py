@@ -1970,6 +1970,29 @@ def flow_kind_text(kind: str, oi_confirmed: bool = False) -> str:
 # VISUALIZATION & CHART GENERATION (PLOTLY INTERACTIVE DASHBOARD)
 # ==============================================================================
 
+def _esc_html(val: Any) -> str:
+    """Minimal HTML escaping for dynamic text inside observation cards."""
+    s = str(val) if val is not None else ""
+    return (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _render_takeaways_box(chart_num: int, bullets: List[str], accent_color: str = "#00E5FF") -> str:
+    """Render a Trader Observation / Key Takeaways HTML box for a chart."""
+    items_html = "\n".join(f"<li>{b}</li>" for b in bullets if b)
+    return f"""
+        <div class="takeaways-box" data-chart="{chart_num}" style="border-left-color: {accent_color};">
+            <div class="takeaways-title">💡 Trader Observation / Key Takeaways (Chart {chart_num})</div>
+            <ul class="takeaways-list">
+                {items_html}
+            </ul>
+        </div>"""
+
+
 def build_interactive_dashboard(
     trade_date: str,
     futures_ref: float,
@@ -1989,32 +2012,40 @@ def build_interactive_dashboard(
     vol_time_series: list = None
 ) -> str:
     """
-    Generates a standalone, responsive, mobile-friendly HTML report with 5 interactive subplots.
+    Generates a standalone, responsive, mobile-friendly HTML report with 5 independent
+    interactive Plotly charts, each with its own separated legend, generous spacing,
+    and a Trader Observation / Key Takeaways box grounded in actual report data.
     """
-    fig = make_subplots(
-        rows=5, cols=1,
-        shared_xaxes=False,
-        vertical_spacing=0.06,
-        specs=[
-            [{"secondary_y": True}],
-            [{"secondary_y": False}],
-            [{"secondary_y": False}],
-            [{"secondary_y": False}],
-            [{"secondary_y": False}],
-        ],
-        subplot_titles=(
-            f"<b>1. Foreign Futures Flow & Running Cost Basis vs S50 Price ({front_series})</b>",
-            "<b>2. Volatility Regime (ATM IV vs Valid Daily Realized Volatility)</b>",
-            f"<b>3. Net Gamma Exposure (GEX) Profile by Strike — {front_series} (200 THB/pt)</b>",
-            f"<b>4. Implied Volatility Smile & Skew Curve — Front ({front_series}) vs Next ({next_series})</b>",
-            f"<b>5. Open Interest Distribution (Call vs Put) & Max Pain ({max_pain:.0f})</b>"
-        ),
-        row_heights=[0.23, 0.18, 0.21, 0.19, 0.19]
+    common_legend = dict(
+        orientation="h",
+        yanchor="bottom",
+        y=1.06,
+        xanchor="left",
+        x=0.0,
+        bgcolor="rgba(24, 34, 50, 0.90)",
+        bordercolor="#2A3950",
+        borderwidth=1,
+        font=dict(size=11.5, color="#E2E8F0"),
+        itemwidth=30,
     )
 
-    # ----------------------------------------------------
-    # Subplot 1: Foreign Flow & Cost Basis vs S50 Price
-    # ----------------------------------------------------
+    def _base_layout(height: int = 430, margin: Optional[dict] = None, legend_y: float = 1.06) -> dict:
+        leg = dict(common_legend)
+        leg["y"] = legend_y
+        return dict(
+            template="plotly_dark",
+            height=height,
+            dragmode=False,
+            showlegend=True,
+            margin=margin or dict(l=64, r=32, t=68, b=48),
+            legend=leg,
+            paper_bgcolor="#162030",
+            plot_bgcolor="#182232",
+        )
+
+    # ====================================================
+    # Chart 1: Foreign Flow & Cost Basis vs S50 Price
+    # ====================================================
     f_series = foreign_footprint.get("series_data", []) if foreign_footprint else []
     if f_series:
         f_dates = [r.get("trade_date") or r.get("date") for r in f_series]
@@ -2031,271 +2062,546 @@ def build_interactive_dashboard(
 
     f_bar_colors = ["#00E676" if x >= 0 else "#FF1744" for x in f_net]
 
-    fig.add_trace(
+    fig1 = make_subplots(specs=[[{"secondary_y": True}]])
+    fig1.add_trace(
         go.Scatter(
             x=f_dates, y=f_px,
             mode="lines+markers", name=f"{front_series} S50 Price",
-            line=dict(color="#00E5FF", width=2),
-            marker=dict(size=4),
+            line=dict(color="#00E5FF", width=2.2),
+            marker=dict(size=5),
             hovertemplate="<b>%{x}</b><br>S50 Close: %{y:.1f} pts<extra></extra>"
         ),
-        row=1, col=1, secondary_y=False
+        secondary_y=False
     )
-    fig.add_trace(
+    fig1.add_trace(
         go.Scatter(
             x=f_dates, y=f_cost,
             mode="lines", name="Foreign Running Cost Basis",
             line=dict(color="#FFD600", width=2, dash="dash"),
             hovertemplate="<b>%{x}</b><br>Foreign Cost: %{y:.1f} pts<extra></extra>"
         ),
-        row=1, col=1, secondary_y=False
+        secondary_y=False
     )
-    fig.add_trace(
+    fig1.add_trace(
         go.Bar(
             x=f_dates, y=f_net,
             name="Daily Foreign Net",
-            marker_color=f_bar_colors, opacity=0.4,
+            marker_color=f_bar_colors, opacity=0.45,
             hovertemplate="<b>%{x}</b><br>Foreign Net: %{y:+,} contracts<extra></extra>"
         ),
-        row=1, col=1, secondary_y=True
+        secondary_y=True
     )
+    fig1.update_layout(**_base_layout(
+        height=450,
+        margin=dict(l=64, r=68, t=76, b=48),
+        legend_y=1.08,
+    ))
+    fig1.update_xaxes(gridcolor="#26354A", fixedrange=True)
+    fig1.update_yaxes(title_text="Price (pts)", gridcolor="#26354A", fixedrange=True, secondary_y=False)
+    fig1.update_yaxes(title_text="Foreign Net", showgrid=False, fixedrange=True, secondary_y=True)
 
-    # ----------------------------------------------------
-    # Subplot 2: Volatility Regime Time-Series
-    # ----------------------------------------------------
+    # Takeaways for Chart 1
+    latest_px = f_px[-1]
+    latest_cost = f_cost[-1]
+    cost_diff = latest_px - latest_cost
+    latest_net = f_net[-1]
+    latest_date = f_dates[-1]
+    if cost_diff > 0.2:
+        cost_pos_txt = f"อยู่เหนือต้นทุนเฉลี่ยต่างชาติ (+{cost_diff:.1f} จุด) สะท้อนฝั่ง Long ยังได้เปรียบ"
+    elif cost_diff < -0.2:
+        cost_pos_txt = f"อยู่ต่ำกว่าต้นทุนเฉลี่ยต่างชาติ ({cost_diff:.1f} จุด) สะท้อนแรงกดดันฝั่ง Short/ขาดทุนฝั่ง Long"
+    else:
+        cost_pos_txt = f"ใกล้เคียงต้นทุนเฉลี่ยต่างชาติ ({cost_diff:+.1f} จุด) เป็นจุดสมดุลระยะสั้น"
+
+    c1_bullets = [
+        f"<strong>ราคาปิดเทียบต้นทุนต่างชาติ:</strong> S50 ล่าสุด <code>{latest_px:.1f}</code> vs ต้นทุนเฉลี่ย <code>{latest_cost:.1f}</code> ({cost_pos_txt})",
+        f"<strong>กระแสเงินล่าสุด ({_esc_html(latest_date)}):</strong> Foreign Net <code>{latest_net:+,}</code> สัญญา | สถานะรวม: <code>{_esc_html(foreign_regime)}</code>",
+    ]
+    if len(f_net) >= 2:
+        win_n = min(5, len(f_net))
+        recent_sum = sum(f_net[-win_n:])
+        c1_bullets.append(
+            f"<strong>โมเมนตัม {win_n} วันล่าสุด:</strong> ยอดสุทธิรวม <code>{recent_sum:+,}</code> สัญญา"
+        )
+    if foreign_footprint:
+        fp_parts = []
+        if foreign_footprint.get("cum_foreign_net") is not None:
+            fp_parts.append(f"สะสม <code>{int(foreign_footprint['cum_foreign_net']):+,}</code> สัญญา")
+        if foreign_footprint.get("z_desc"):
+            fp_parts.append(_esc_html(foreign_footprint["z_desc"]))
+        if foreign_footprint.get("divergence_text"):
+            fp_parts.append(_esc_html(foreign_footprint["divergence_text"]))
+        if fp_parts:
+            c1_bullets.append("<strong>Footprint:</strong> " + " | ".join(fp_parts))
+
+    # ====================================================
+    # Chart 2: Volatility Regime (ATM IV vs Daily RV)
+    # ====================================================
+    fig2 = go.Figure()
     if vol_time_series:
         v_dates = [v.get("trade_date") or v.get("date") for v in vol_time_series]
         v_iv = [v["atm_iv"] * 100.0 if v.get("atm_iv") is not None else None for v in vol_time_series]
         v_rv = [v["rv_annualized"] * 100.0 if v.get("rv_annualized") is not None else None for v in vol_time_series]
 
-        fig.add_trace(
+        fig2.add_trace(
             go.Scatter(
                 x=v_dates, y=v_iv,
                 mode="lines+markers", name="ATM IV (%)",
-                line=dict(color="#BA68C8", width=2),
+                line=dict(color="#BA68C8", width=2.2),
                 marker=dict(size=5),
                 connectgaps=True,
                 hovertemplate="<b>%{x}</b><br>ATM IV: %{y:.2f}%<extra></extra>"
-            ),
-            row=2, col=1
+            )
         )
-        fig.add_trace(
+        fig2.add_trace(
             go.Scatter(
                 x=v_dates, y=v_rv,
                 mode="lines+markers", name="Daily RV (%) [≥310 bars]",
-                line=dict(color="#00E676", width=2),
+                line=dict(color="#00E676", width=2.2),
                 marker=dict(size=6, symbol="diamond"),
                 connectgaps=False,
                 hovertemplate="<b>%{x}</b><br>Daily RV: %{y:.2f}%<extra></extra>"
-            ),
-            row=2, col=1
+            )
         )
     else:
-        fig.add_trace(
+        fig2.add_trace(
             go.Scatter(
                 x=[trade_date], y=[0.0],
                 mode="markers", name="ATM IV (%)",
                 marker=dict(size=5, color="#BA68C8")
-            ),
-            row=2, col=1
+            )
         )
+    fig2.update_layout(**_base_layout(
+        height=400,
+        margin=dict(l=64, r=32, t=68, b=48),
+        legend_y=1.06,
+    ))
+    fig2.update_xaxes(gridcolor="#26354A", fixedrange=True)
+    fig2.update_yaxes(title_text="Volatility (%)", gridcolor="#26354A", fixedrange=True)
 
-    # ----------------------------------------------------
-    # Subplot 3: Net GEX Profile
-    # ----------------------------------------------------
-    bar_colors = ["#00E676" if x >= 0 else "#FF1744" for x in res_df["net_gex_mb"]]
-    fig.add_trace(
+    # Takeaways for Chart 2
+    if vol_time_series:
+        valid_iv_pts = [(v.get("trade_date") or v.get("date"), v["atm_iv"] * 100.0) for v in vol_time_series if v.get("atm_iv") is not None]
+        valid_rv_pts = [(v.get("trade_date") or v.get("date"), v["rv_annualized"] * 100.0) for v in vol_time_series if v.get("rv_annualized") is not None]
+        c2_bullets = []
+        if valid_iv_pts:
+            iv_d, iv_val = valid_iv_pts[-1]
+            c2_bullets.append(f"<strong>ATM IV ล่าสุด ({_esc_html(iv_d)}):</strong> <code>{iv_val:.2f}%</code>")
+        if valid_rv_pts:
+            rv_d, rv_val = valid_rv_pts[-1]
+            c2_bullets.append(f"<strong>Daily RV ล่าสุด ({_esc_html(rv_d)}):</strong> <code>{rv_val:.2f}%</code> (มีข้อมูล RV ครบเกณฑ์ ≥310 bars จำนวน <code>{len(valid_rv_pts)}/{len(vol_time_series)}</code> วัน)")
+        else:
+            c2_bullets.append(f"<strong>Daily RV:</strong> ยังไม่มีวันที่ผ่านเกณฑ์ ≥310 bars จากทั้งหมด <code>{len(vol_time_series)}</code> วัน")
+        if valid_iv_pts and valid_rv_pts:
+            spread = valid_iv_pts[-1][1] - valid_rv_pts[-1][1]
+            if spread > 0.5:
+                spread_msg = f"IV สูงกว่า RV (<code>{spread:+.2f}%</code>) — Options มี Risk Premium สูงกว่าการแกว่งจริง เอื้อต่อกลยุทธ์ขาย Premium / เทรดในกรอบ"
+            elif spread < -0.5:
+                spread_msg = f"IV ต่ำกว่า RV (<code>{spread:+.2f}%</code>) — ตลาดจริงแกว่งแรงกว่าที่ Options ประเมินไว้ ระวังความเสี่ยง Breakout"
+            else:
+                spread_msg = f"IV ใกล้เคียง RV (<code>{spread:+.2f}%</code>) — ราคา Options สอดคล้องกับการแกว่งตัวจริง"
+            c2_bullets.append(f"<strong>IV–RV Spread:</strong> {spread_msg}")
+    else:
+        c2_bullets = [
+            "<strong>ข้อมูล Time-Series:</strong> ไม่มีข้อมูลย้อนหลังของ ATM IV และ Daily RV สำหรับรายงานชุดนี้"
+        ]
+
+    # ====================================================
+    # Chart 3: Net GEX Profile by Strike
+    # ====================================================
+    fig3 = go.Figure()
+    bar_colors = ["#00E676" if x >= 0 else "#FF1744" for x in res_df["net_gex_mb"]] if not res_df.empty else []
+    fig3.add_trace(
         go.Bar(
-            x=res_df["strike"],
-            y=res_df["net_gex_mb"],
+            x=res_df["strike"] if not res_df.empty else [],
+            y=res_df["net_gex_mb"] if not res_df.empty else [],
             marker_color=bar_colors,
             name="Net GEX (MB/pt)",
             hovertemplate="<b>Strike %{x}</b><br>Net GEX: %{y:.2f} MB/pt<extra></extra>"
-        ),
-        row=3, col=1
+        )
     )
-
-    # Key Level Lines for Row 3
-    # Futures Ref line
-    fig.add_vline(
+    fig3.add_vline(
         x=futures_ref, line_width=2, line_dash="dash", line_color="#00E5FF",
         annotation_text=f"F: {futures_ref:.1f}", annotation_position="top left",
         annotation_font=dict(color="#00E5FF", size=11),
-        row=3, col=1
     )
-    # Expected Move 1-SD Lines
     if upper_1sd is not None:
-        fig.add_vline(
+        fig3.add_vline(
             x=upper_1sd, line_width=1.5, line_dash="dot", line_color="#B388FF",
             annotation_text=f"Upper 1-SD: {upper_1sd:.1f}", annotation_position="top right",
-            annotation_font=dict(color="#B388FF", size=9),
-            row=3, col=1
+            annotation_font=dict(color="#B388FF", size=9.5),
         )
     if lower_1sd is not None:
-        fig.add_vline(
+        fig3.add_vline(
             x=lower_1sd, line_width=1.5, line_dash="dot", line_color="#B388FF",
             annotation_text=f"Lower 1-SD: {lower_1sd:.1f}", annotation_position="bottom left",
-            annotation_font=dict(color="#B388FF", size=9),
-            row=3, col=1
+            annotation_font=dict(color="#B388FF", size=9.5),
         )
-
-    # Gamma Flip Line
     if not math.isnan(gamma_flip_cum):
-        fig.add_vline(
+        fig3.add_vline(
             x=gamma_flip_cum, line_width=2.5, line_dash="dot", line_color="#FFD600",
             annotation_text=f"Flip: {gamma_flip_cum:.1f}", annotation_position="bottom right",
             annotation_font=dict(color="#FFD600", size=11),
-            row=3, col=1
         )
-    # Call Wall
-    fig.add_vline(
+    fig3.add_vline(
         x=call_wall, line_width=1.5, line_dash="dashdot", line_color="#69F0AE",
         annotation_text=f"Call Wall: {call_wall:.0f}", annotation_position="top right",
         annotation_font=dict(color="#69F0AE", size=10),
-        row=3, col=1
     )
-    # Put Wall
-    fig.add_vline(
+    fig3.add_vline(
         x=put_wall, line_width=1.5, line_dash="dashdot", line_color="#FF5252",
         annotation_text=f"Put Wall: {put_wall:.0f}", annotation_position="bottom left",
         annotation_font=dict(color="#FF5252", size=10),
-        row=3, col=1
     )
+    fig3.update_layout(**_base_layout(
+        height=450,
+        margin=dict(l=64, r=36, t=76, b=48),
+        legend_y=1.08,
+    ))
+    fig3.update_xaxes(gridcolor="#26354A", fixedrange=True)
+    fig3.update_yaxes(title_text="Net GEX (MB/pt)", gridcolor="#26354A", fixedrange=True)
 
-    # ----------------------------------------------------
-    # Subplot 4: IV Smile & Skew Curve
-    # ----------------------------------------------------
+    # Takeaways for Chart 3
+    total_gex_mb = float(res_df["net_gex_mb"].sum()) if not res_df.empty else 0.0
+    c3_bullets = []
+    if not math.isnan(gamma_flip_cum):
+        flip_gap = futures_ref - gamma_flip_cum
+        if flip_gap >= 0:
+            regime_msg = f"<strong>Positive Gamma</strong> (S50 สูงกว่า Flip <code>+{flip_gap:.1f}</code> จุด) — ดีลเลอร์มัก Hedge สวนทาง ช่วยชะลอความผันผวน"
+        else:
+            regime_msg = f"<strong>Negative Gamma</strong> (S50 ต่ำกว่า Flip <code>{flip_gap:.1f}</code> จุด) — ดีลเลอร์มัก Hedge ตามทิศ เพิ่มความผันผวน"
+        c3_bullets.append(f"<strong>โซน Gamma (Flip {gamma_flip_cum:.1f}):</strong> {regime_msg}")
+    else:
+        c3_bullets.append("<strong>โซน Gamma:</strong> ไม่พบจุดตัด Gamma Flip ที่ชัดเจนจากข้อมูล Strike ปัจจุบัน")
+
+    walls_txt = f"Put Wall <code>{put_wall:.0f}</code> (แนวรับโครงสร้าง) | Call Wall <code>{call_wall:.0f}</code> (แนวต้านโครงสร้าง)"
+    if upper_1sd is not None and lower_1sd is not None:
+        walls_txt += f" | กรอบ 1-SD <code>{lower_1sd:.1f} – {upper_1sd:.1f}</code>"
+    c3_bullets.append(f"<strong>แนวสำคัญ:</strong> {walls_txt}")
+
+    if not res_df.empty:
+        pos_row = res_df.loc[res_df["net_gex_mb"].idxmax()]
+        neg_row = res_df.loc[res_df["net_gex_mb"].idxmin()]
+        c3_bullets.append(
+            f"<strong>Net GEX รวม:</strong> <code>{total_gex_mb:+.2f} MB/pt</code> "
+            f"(บวกสูงสุดที่ Strike <code>{float(pos_row['strike']):.0f}</code>: <code>{float(pos_row['net_gex_mb']):+.2f}</code> | "
+            f"ลบสูงสุดที่ Strike <code>{float(neg_row['strike']):.0f}</code>: <code>{float(neg_row['net_gex_mb']):+.2f}</code>)"
+        )
+
+    # ====================================================
+    # Chart 4: IV Smile & Skew Curve
+    # ====================================================
+    fig4 = go.Figure()
+    c_front = pd.DataFrame()
+    p_front = pd.DataFrame()
+    c_next = pd.DataFrame()
+
     if not iv_df_front.empty:
         c_front = iv_df_front[(iv_df_front["option_type"] == "C") & (iv_df_front["iv"].notnull())].sort_values("strike")
         p_front = iv_df_front[(iv_df_front["option_type"] == "P") & (iv_df_front["iv"].notnull())].sort_values("strike")
-        fig.add_trace(
-            go.Scatter(
-                x=c_front["strike"], y=c_front["iv"] * 100.0,
-                mode="lines+markers", name=f"{front_series} Call IV (%)",
-                line=dict(color="#00E5FF", width=2),
-                marker=dict(size=5),
-                hovertemplate="<b>%{x} Call</b><br>IV: %{y:.2f}%<extra></extra>"
-            ),
-            row=4, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=p_front["strike"], y=p_front["iv"] * 100.0,
-                mode="lines+markers", name=f"{front_series} Put IV (%)",
-                line=dict(color="#FF4081", width=2),
-                marker=dict(size=5),
-                hovertemplate="<b>%{x} Put</b><br>IV: %{y:.2f}%<extra></extra>"
-            ),
-            row=4, col=1
-        )
+        if not c_front.empty:
+            fig4.add_trace(
+                go.Scatter(
+                    x=c_front["strike"], y=c_front["iv"] * 100.0,
+                    mode="lines+markers", name=f"{front_series} Call IV (%)",
+                    line=dict(color="#00E5FF", width=2.2),
+                    marker=dict(size=5),
+                    hovertemplate="<b>%{x} Call</b><br>IV: %{y:.2f}%<extra></extra>"
+                )
+            )
+        if not p_front.empty:
+            fig4.add_trace(
+                go.Scatter(
+                    x=p_front["strike"], y=p_front["iv"] * 100.0,
+                    mode="lines+markers", name=f"{front_series} Put IV (%)",
+                    line=dict(color="#FF4081", width=2.2),
+                    marker=dict(size=5),
+                    hovertemplate="<b>%{x} Put</b><br>IV: %{y:.2f}%<extra></extra>"
+                )
+            )
 
     if not iv_df_next.empty:
         c_next = iv_df_next[(iv_df_next["option_type"] == "C") & (iv_df_next["iv"].notnull())].sort_values("strike")
-        fig.add_trace(
-            go.Scatter(
-                x=c_next["strike"], y=c_next["iv"] * 100.0,
-                mode="lines", name=f"{next_series} Term Skew (%)",
-                line=dict(color="#B388FF", width=1.5, dash="dot"),
-                hovertemplate="<b>%{x} Next Q</b><br>IV: %{y:.2f}%<extra></extra>"
-            ),
-            row=4, col=1
+        if not c_next.empty:
+            fig4.add_trace(
+                go.Scatter(
+                    x=c_next["strike"], y=c_next["iv"] * 100.0,
+                    mode="lines", name=f"{next_series} Term Skew (%)",
+                    line=dict(color="#B388FF", width=1.8, dash="dot"),
+                    hovertemplate="<b>%{x} Next Q</b><br>IV: %{y:.2f}%<extra></extra>"
+                )
+            )
+
+    fig4.add_vline(
+        x=futures_ref, line_width=1.5, line_dash="dash", line_color="#78909C",
+        annotation_text=f"F: {futures_ref:.1f}", annotation_position="top left",
+        annotation_font=dict(color="#B0BEC5", size=10),
+    )
+    fig4.update_layout(**_base_layout(
+        height=410,
+        margin=dict(l=64, r=32, t=70, b=48),
+        legend_y=1.06,
+    ))
+    fig4.update_xaxes(gridcolor="#26354A", fixedrange=True)
+    fig4.update_yaxes(title_text="Implied Volatility (%)", gridcolor="#26354A", fixedrange=True)
+
+    # Takeaways for Chart 4
+    c4_bullets = []
+    if not c_front.empty or not p_front.empty:
+        if not c_front.empty and not p_front.empty:
+            otm_puts = p_front[p_front["strike"] < futures_ref]
+            otm_calls = c_front[c_front["strike"] > futures_ref]
+            avg_p = float(otm_puts["iv"].mean() * 100.0) if not otm_puts.empty else float(p_front["iv"].mean() * 100.0)
+            avg_c = float(otm_calls["iv"].mean() * 100.0) if not otm_calls.empty else float(c_front["iv"].mean() * 100.0)
+            skew_diff = avg_p - avg_c
+            if skew_diff > 1.0:
+                skew_note = f"Put IV สูงกว่า Call IV (<code>{skew_diff:+.2f}%</code>) — ตลาดให้น้ำหนักประกันความเสี่ยงขาลง (Downside Hedging)"
+            elif skew_diff < -1.0:
+                skew_note = f"Call IV สูงกว่า Put IV (<code>{skew_diff:+.2f}%</code>) — มีแรงเก็งกำไร/ป้องกันความเสี่ยงขาขึ้นเด่น"
+            else:
+                skew_note = f"Put IV และ Call IV ใกล้เคียงกัน (<code>{skew_diff:+.2f}%</code>) — ความคาดหวังความเสี่ยงสองฝั่งสมดุล"
+            c4_bullets.append(f"<strong>โครงสร้าง Skew ({_esc_html(front_series)}):</strong> {skew_note}")
+        if not c_front.empty:
+            atm_c_row = c_front.iloc[(c_front["strike"] - futures_ref).abs().argsort()[:1]].iloc[0]
+            c4_bullets.append(
+                f"<strong>Call IV ใกล้ ATM (Strike {float(atm_c_row['strike']):.0f}):</strong> <code>{float(atm_c_row['iv']) * 100.0:.2f}%</code>"
+            )
+        if not p_front.empty:
+            atm_p_row = p_front.iloc[(p_front["strike"] - futures_ref).abs().argsort()[:1]].iloc[0]
+            c4_bullets.append(
+                f"<strong>Put IV ใกล้ ATM (Strike {float(atm_p_row['strike']):.0f}):</strong> <code>{float(atm_p_row['iv']) * 100.0:.2f}%</code>"
+            )
+        if not c_next.empty and not c_front.empty:
+            front_atm_iv = float(c_front.iloc[(c_front["strike"] - futures_ref).abs().argsort()[:1]].iloc[0]["iv"] * 100.0)
+            next_atm_iv = float(c_next.iloc[(c_next["strike"] - futures_ref).abs().argsort()[:1]].iloc[0]["iv"] * 100.0)
+            term_diff = next_atm_iv - front_atm_iv
+            term_state = "Contango (ซีรีส์ถัดไปแพงกว่า)" if term_diff >= 0 else "Backwardation (ซีรีส์ใกล้แพงกว่า)"
+            c4_bullets.append(
+                f"<strong>Term Structure ({_esc_html(front_series)} vs {_esc_html(next_series)}):</strong> "
+                f"<code>{front_atm_iv:.2f}%</code> vs <code>{next_atm_iv:.2f}%</code> ({term_state})"
+            )
+    else:
+        c4_bullets.append(
+            f"<strong>ข้อมูล IV Smile:</strong> ไม่มีข้อมูล Strike-level IV ของ {_esc_html(front_series)} / {_esc_html(next_series)} ในชุดข้อมูลนี้"
         )
 
-    fig.add_vline(
-        x=futures_ref, line_width=1.5, line_dash="dash", line_color="#78909C",
-        row=4, col=1
-    )
-
-    # ----------------------------------------------------
-    # Subplot 5: Open Interest Distribution
-    # ----------------------------------------------------
-    fig.add_trace(
+    # ====================================================
+    # Chart 5: Open Interest Distribution & Max Pain
+    # ====================================================
+    fig5 = go.Figure()
+    fig5.add_trace(
         go.Bar(
-            x=res_df["strike"], y=res_df["call_oi"],
+            x=res_df["strike"] if not res_df.empty else [],
+            y=res_df["call_oi"] if not res_df.empty else [],
             name="Call OI", marker_color="#29B6F6", opacity=0.85,
             hovertemplate="<b>Strike %{x} Call OI</b>: %{y:,}<extra></extra>"
-        ),
-        row=5, col=1
+        )
     )
-    fig.add_trace(
+    fig5.add_trace(
         go.Bar(
-            x=res_df["strike"], y=res_df["put_oi"],
+            x=res_df["strike"] if not res_df.empty else [],
+            y=res_df["put_oi"] if not res_df.empty else [],
             name="Put OI", marker_color="#FF7043", opacity=0.85,
             hovertemplate="<b>Strike %{x} Put OI</b>: %{y:,}<extra></extra>"
-        ),
-        row=5, col=1
+        )
     )
-
-    fig.add_vline(
+    fig5.add_vline(
         x=max_pain, line_width=2, line_dash="dash", line_color="#FFD600",
         annotation_text=f"Max Pain: {max_pain:.0f}", annotation_position="top left",
-        annotation_font=dict(color="#FFD600", size=10),
-        row=5, col=1
+        annotation_font=dict(color="#FFD600", size=10.5),
     )
+    fig5.update_layout(**_base_layout(
+        height=410,
+        margin=dict(l=64, r=32, t=70, b=54),
+        legend_y=1.06,
+    ))
+    fig5.update_layout(barmode="group")
+    fig5.update_xaxes(title_text="Strike Price", gridcolor="#26354A", fixedrange=True)
+    fig5.update_yaxes(title_text="Contracts (OI)", gridcolor="#26354A", fixedrange=True)
 
-    fig.update_layout(
-        template="plotly_dark",
-        title=dict(
-            text=f"<b>SET50 PRE-MARKET QUANT RADAR</b> | As of EOD {trade_date} (Flow Regime: {foreign_regime})",
-            font=dict(size=18, color="#FFFFFF"),
-            x=0.03, y=0.99
-        ),
-        height=1750,
-        dragmode=False,
-        margin=dict(l=60, r=60, t=80, b=50),
-        barmode="group",
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.005,
-            xanchor="right",
-            x=0.98,
-            font=dict(size=11)
-        ),
-        paper_bgcolor="#121824",
-        plot_bgcolor="#182232"
-    )
+    # Takeaways for Chart 5
+    c5_bullets = []
+    if not res_df.empty:
+        tot_call_oi = int(res_df["call_oi"].sum())
+        tot_put_oi = int(res_df["put_oi"].sum())
+        pcr_txt = f"<code>{tot_put_oi / tot_call_oi:.2f}</code>" if tot_call_oi > 0 else "N/A"
+        top_call_row = res_df.loc[res_df["call_oi"].idxmax()]
+        top_put_row = res_df.loc[res_df["put_oi"].idxmax()]
+        mp_gap = futures_ref - max_pain
+        c5_bullets.append(
+            f"<strong>ภาพรวม OI ({_esc_html(front_series)}):</strong> Call OI รวม <code>{tot_call_oi:,}</code> | "
+            f"Put OI รวม <code>{tot_put_oi:,}</code> | Put/Call Ratio = {pcr_txt}"
+        )
+        c5_bullets.append(
+            f"<strong>จุดกระจุกตัวสูงสุด:</strong> Call OI หนาสุดที่ Strike <code>{float(top_call_row['strike']):.0f}</code> "
+            f"(<code>{int(top_call_row['call_oi']):,}</code> สัญญา) | "
+            f"Put OI หนาสุดที่ Strike <code>{float(top_put_row['strike']):.0f}</code> "
+            f"(<code>{int(top_put_row['put_oi']):,}</code> สัญญา)"
+        )
+        c5_bullets.append(
+            f"<strong>Max Pain ({max_pain:.0f}):</strong> S50 ล่าสุดอยู่ที่ <code>{futures_ref:.1f}</code> "
+            f"(ห่างจาก Max Pain <code>{mp_gap:+.1f}</code> จุด)"
+        )
+    else:
+        c5_bullets.append(f"<strong>Max Pain:</strong> <code>{max_pain:.0f}</code> (ไม่มีข้อมูลกระจายตัว OI ราย Strike)")
 
-    fig.update_xaxes(gridcolor="#26354A", fixedrange=True, row=1, col=1)
-    fig.update_yaxes(title_text="Price (pts)", gridcolor="#26354A", fixedrange=True, row=1, col=1, secondary_y=False)
-    fig.update_yaxes(title_text="Foreign Net", showgrid=False, fixedrange=True, row=1, col=1, secondary_y=True)
-
-    fig.update_xaxes(gridcolor="#26354A", fixedrange=True, row=2, col=1)
-    fig.update_yaxes(title_text="Volatility (%)", gridcolor="#26354A", fixedrange=True, row=2, col=1)
-
-    fig.update_xaxes(gridcolor="#26354A", fixedrange=True, row=3, col=1)
-    fig.update_yaxes(title_text="Net GEX (MB/pt)", gridcolor="#26354A", fixedrange=True, row=3, col=1)
-
-    fig.update_xaxes(gridcolor="#26354A", fixedrange=True, row=4, col=1)
-    fig.update_yaxes(title_text="Implied Volatility (%)", gridcolor="#26354A", fixedrange=True, row=4, col=1)
-
-    fig.update_xaxes(title_text="Strike Price", gridcolor="#26354A", fixedrange=True, row=5, col=1)
-    fig.update_yaxes(title_text="Contracts (OI)", gridcolor="#26354A", fixedrange=True, row=5, col=1)
-
+    # ====================================================
+    # Assemble Standalone Responsive HTML Document
+    # ====================================================
     plotly_config = {
         "displayModeBar": False,
         "scrollZoom": False,
         "responsive": True
     }
 
-    raw_html = fig.to_html(include_plotlyjs=True, full_html=True, config=plotly_config)
+    chart1_html = fig1.to_html(include_plotlyjs=True, full_html=False, config=plotly_config)
+    chart2_html = fig2.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
+    chart3_html = fig3.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
+    chart4_html = fig4.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
+    chart5_html = fig5.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
 
-    custom_injections = """
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-    <meta http-equiv="Pragma" content="no-cache">
-    <meta http-equiv="Expires" content="0">
+    charts_spec = [
+        (1, f"1. Foreign Futures Flow &amp; Running Cost Basis vs S50 Price ({_esc_html(front_series)})", chart1_html, c1_bullets, "#00E5FF"),
+        (2, "2. Volatility Regime (ATM IV vs Valid Daily Realized Volatility)", chart2_html, c2_bullets, "#BA68C8"),
+        (3, f"3. Net Gamma Exposure (GEX) Profile by Strike — {_esc_html(front_series)} (200 THB/pt)", chart3_html, c3_bullets, "#00E676"),
+        (4, f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})", chart4_html, c4_bullets, "#FF4081"),
+        (5, f"5. Open Interest Distribution (Call vs Put) &amp; Max Pain ({max_pain:.0f})", chart5_html, c5_bullets, "#FFD600"),
+    ]
+
+    cards_html = "\n".join(
+        f"""
+        <section class="chart-card" id="chart-card-{num}">
+            <h2 class="chart-title">{title}</h2>
+            <div class="chart-plot-wrap">
+                {plot_html}
+            </div>
+            {_render_takeaways_box(num, bullets, accent_color=accent)}
+        </section>"""
+        for num, title, plot_html, bullets, accent in charts_spec
+    )
+
+    final_html = f"""<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>SET50 Pre-Market Quant Radar | {_esc_html(trade_date)}</title>
     <style>
-        .js-plotly-plot, .plotly, .plot-container {
+        * {{ box-sizing: border-box; }}
+        body {{
+            margin: 0;
+            padding: 20px 16px 40px;
+            background-color: #0D131F;
+            color: #E2E8F0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Thai", sans-serif;
+            line-height: 1.55;
+        }}
+        .dashboard-container {{
+            max-width: 1120px;
+            margin: 0 auto;
+        }}
+        .dashboard-header {{
+            background: linear-gradient(135deg, #162030 0%, #1B283C 100%);
+            border: 1px solid #26354A;
+            border-radius: 12px;
+            padding: 18px 22px;
+            margin-bottom: 24px;
+        }}
+        .dashboard-header h1 {{
+            margin: 0 0 6px;
+            font-size: 1.25rem;
+            color: #FFFFFF;
+            letter-spacing: 0.2px;
+        }}
+        .dashboard-meta {{
+            font-size: 0.9rem;
+            color: #94A3B8;
+        }}
+        .dashboard-meta strong {{
+            color: #00E5FF;
+        }}
+        .chart-card {{
+            background-color: #162030;
+            border: 1px solid #26354A;
+            border-radius: 12px;
+            padding: 18px 18px 20px;
+            margin-bottom: 26px;
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+        }}
+        .chart-title {{
+            margin: 0 0 14px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid #243349;
+            font-size: 1.05rem;
+            font-weight: 600;
+            color: #F8FAFC;
+        }}
+        .chart-plot-wrap {{
+            width: 100%;
+            margin-bottom: 14px;
+        }}
+        .takeaways-box {{
+            background-color: #101827;
+            border: 1px solid #243349;
+            border-left: 4px solid #00E5FF;
+            border-radius: 8px;
+            padding: 12px 16px;
+        }}
+        .takeaways-title {{
+            font-size: 0.9rem;
+            font-weight: 600;
+            color: #F1F5F9;
+            margin-bottom: 6px;
+        }}
+        .takeaways-list {{
+            margin: 0;
+            padding-left: 18px;
+            font-size: 0.88rem;
+            color: #CBD5E1;
+        }}
+        .takeaways-list li {{
+            margin-bottom: 4px;
+        }}
+        .takeaways-list li:last-child {{
+            margin-bottom: 0;
+        }}
+        .takeaways-list code {{
+            background-color: #1E293B;
+            color: #F8FAFC;
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.85em;
+        }}
+        .js-plotly-plot, .plotly, .plot-container {{
             pointer-events: none !important;
             touch-action: pan-x pan-y pinch-zoom !important;
-        }
+        }}
+        @media (max-width: 640px) {{
+            body {{ padding: 12px 8px 28px; }}
+            .chart-card {{ padding: 14px 10px 16px; margin-bottom: 20px; }}
+            .chart-title {{ font-size: 0.96rem; }}
+        }}
     </style>
+</head>
+<body>
+    <main class="dashboard-container">
+        <header class="dashboard-header">
+            <h1>SET50 PRE-MARKET QUANT RADAR</h1>
+            <div class="dashboard-meta">
+                As of EOD <strong>{_esc_html(trade_date)}</strong> |
+                Ref Futures (<strong>{_esc_html(front_series)}</strong>): <strong>{futures_ref:.1f}</strong> |
+                Flow Regime: <strong>{_esc_html(foreign_regime)}</strong>
+            </div>
+        </header>
+        {cards_html}
+    </main>
+</body>
+</html>
 """
-
-    if "</head>" in raw_html:
-        final_html = raw_html.replace("</head>", f"{custom_injections}\n</head>", 1)
-    else:
-        final_html = custom_injections + "\n" + raw_html
 
     html_path = f"premarket_report_{trade_date}.html"
     with open(html_path, "w", encoding="utf-8") as f:
