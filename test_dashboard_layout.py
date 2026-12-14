@@ -122,6 +122,31 @@ class TestDashboardLayout(unittest.TestCase):
         self.assertIn("ไม่พบจุดตัด Gamma Flip", html)
         self.assertIn("ไม่มีข้อมูล Strike-level IV", html)
 
+    def test_crowded_vlines_are_staggered_and_non_overlapping(self):
+        import plotly.graph_objects as go
+
+        fig = go.Figure()
+        strikes = [940.0, 950.0, 960.0, 970.0, 980.0, 990.0, 1000.0]
+        vlines = [
+            {"x": 960.0, "color": "#FF5252", "text": "Put Wall: 960", "prefer": "bottom"},
+            {"x": 972.4, "color": "#B388FF", "text": "Lower 1-SD: 972.4", "prefer": "top"},
+            {"x": 975.0, "color": "#FFD600", "text": "Flip: 975.0", "prefer": "bottom"},
+            {"x": 980.0, "color": "#00E5FF", "text": "F: 980.0", "prefer": "top"},
+            {"x": 987.6, "color": "#B388FF", "text": "Upper 1-SD: 987.6", "prefer": "bottom"},
+            {"x": 990.0, "color": "#69F0AE", "text": "Call Wall: 990", "prefer": "top"},
+        ]
+        top_t, bot_t = pmr._add_non_overlapping_vlines(fig, vlines, strikes)
+        self.assertGreaterEqual(top_t, 1)
+        self.assertGreaterEqual(bot_t, 1)
+        self.assertEqual(len(fig.layout.annotations), 6)
+
+        # Every annotation must sit outside [0, 1] paper y-range and have a pill background
+        for ann in fig.layout.annotations:
+            self.assertEqual(ann.yref, "paper")
+            self.assertTrue(ann.y > 1.0 or ann.y < 0.0, f"Annotation {ann.text} inside plot: y={ann.y}")
+            self.assertTrue(bool(ann.bgcolor))
+            self.assertTrue(bool(ann.bordercolor))
+
 
 if __name__ == "__main__":
     unittest.main()

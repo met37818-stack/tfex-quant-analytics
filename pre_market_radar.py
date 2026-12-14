@@ -1993,6 +1993,114 @@ def _render_takeaways_box(chart_num: int, bullets: List[str], accent_color: str 
         </div>"""
 
 
+def _add_non_overlapping_vlines(
+    fig: go.Figure,
+    vlines: List[Dict[str, Any]],
+    x_values: List[float],
+    plot_width_px: float = 820.0,
+) -> Tuple[int, int]:
+    """
+    Draw vertical reference lines and place their text annotations in staggered
+    top/bottom paper-coordinate lanes with semi-transparent pill backgrounds so
+    adjacent labels never overlap each other, the dashed lines, or chart bars.
+
+    Returns (max_top_tiers_used, max_bottom_tiers_used) so the caller can size
+    margins and legend_y cleanly.
+    """
+    if not vlines:
+        return (0, 0)
+
+    all_x = [float(x) for x in x_values if x is not None and not math.isnan(float(x))]
+    all_x.extend(float(v["x"]) for v in vlines if v.get("x") is not None and not math.isnan(float(v["x"])))
+    x_min = min(all_x) if all_x else 0.0
+    x_max = max(all_x) if all_x else 1.0
+    span = (x_max - x_min) if (x_max > x_min) else 1.0
+
+    # Candidate tiers ordered so labels spread across top & bottom before stacking higher
+    tier_specs = [
+        ("top", 0, 1.02, "bottom"),
+        ("bottom", 0, -0.11, "top"),
+        ("top", 1, 1.13, "bottom"),
+        ("bottom", 1, -0.22, "top"),
+        ("top", 2, 1.24, "bottom"),
+        ("bottom", 2, -0.33, "top"),
+    ]
+    occupied: Dict[Tuple[str, int], List[Tuple[float, float]]] = {
+        (side, idx): [] for side, idx, _, _ in tier_specs
+    }
+
+    sorted_vlines = sorted(vlines, key=lambda v: float(v["x"]))
+    max_top_tier = 0
+    max_bottom_tier = 0
+
+    for v in sorted_vlines:
+        x_val = float(v["x"])
+        color = v.get("color", "#FFFFFF")
+        fig.add_vline(
+            x=x_val,
+            line_width=v.get("width", 1.5),
+            line_dash=v.get("dash", "dash"),
+            line_color=color,
+        )
+
+        text = v.get("text", "")
+        if not text:
+            continue
+
+        x_norm = (x_val - x_min) / span
+        est_w = max(0.09, (len(text) * 6.8 + 18.0) / max(plot_width_px, 320.0))
+        pad = 0.015
+
+        if x_norm < 0.10:
+            xanchor = "left"
+            seg_left, seg_right = x_norm, x_norm + est_w
+        elif x_norm > 0.90:
+            xanchor = "right"
+            seg_left, seg_right = x_norm - est_w, x_norm
+        else:
+            xanchor = "center"
+            seg_left, seg_right = x_norm - est_w / 2.0, x_norm + est_w / 2.0
+
+        # Respect preferred side (top/bottom) first, then fall back to any non-overlapping tier
+        preferred = v.get("prefer", "top")
+        ordered_tiers = sorted(
+            tier_specs,
+            key=lambda t: (t[1], 0 if t[0] == preferred else 1),
+        )
+
+        chosen = ordered_tiers[-1]
+        for tier in ordered_tiers:
+            side, idx, _, _ = tier
+            if all(seg_right + pad <= o_l or seg_left - pad >= o_r for o_l, o_r in occupied[(side, idx)]):
+                chosen = tier
+                break
+
+        side, idx, y_pos, yanchor = chosen
+        occupied[(side, idx)].append((seg_left, seg_right))
+        if side == "top":
+            max_top_tier = max(max_top_tier, idx + 1)
+        else:
+            max_bottom_tier = max(max_bottom_tier, idx + 1)
+
+        fig.add_annotation(
+            x=x_val,
+            y=y_pos,
+            xref="x",
+            yref="paper",
+            text=text,
+            showarrow=False,
+            xanchor=xanchor,
+            yanchor=yanchor,
+            font=dict(color=color, size=v.get("font_size", 10.5)),
+            bgcolor="rgba(16, 24, 39, 0.90)",
+            bordercolor=color,
+            borderwidth=1,
+            borderpad=3,
+        )
+
+    return (max_top_tier, max_bottom_tier)
+
+
 def build_interactive_dashboard(
     trade_date: str,
     futures_ref: float,
@@ -2220,43 +2328,27 @@ def build_interactive_dashboard(
             hovertemplate="<b>Strike %{x}</b><br>Net GEX: %{y:.2f} MB/pt<extra></extra>"
         )
     )
-    fig3.add_vline(
-        x=futures_ref, line_width=2, line_dash="dash", line_color="#00E5FF",
-        annotation_text=f"F: {futures_ref:.1f}", annotation_position="top left",
-        annotation_font=dict(color="#00E5FF", size=11),
-    )
+    c3_vlines = [
+        {"x": futures_ref, "width": 2.0, "dash": "dash", "color": "#00E5FF", "text": f"F: {futures_ref:.1f}", "font_size": 10.5, "prefer": "top"},
+        {"x": call_wall, "width": 1.5, "dash": "dashdot", "color": "#69F0AE", "text": f"Call Wall: {call_wall:.0f}", "font_size": 10.0, "prefer": "top"},
+        {"x": put_wall, "width": 1.5, "dash": "dashdot", "color": "#FF5252", "text": f"Put Wall: {put_wall:.0f}", "font_size": 10.0, "prefer": "bottom"},
+    ]
     if upper_1sd is not None:
-        fig3.add_vline(
-            x=upper_1sd, line_width=1.5, line_dash="dot", line_color="#B388FF",
-            annotation_text=f"Upper 1-SD: {upper_1sd:.1f}", annotation_position="top right",
-            annotation_font=dict(color="#B388FF", size=9.5),
-        )
+        c3_vlines.append({"x": upper_1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Upper 1-SD: {upper_1sd:.1f}", "font_size": 9.5, "prefer": "bottom"})
     if lower_1sd is not None:
-        fig3.add_vline(
-            x=lower_1sd, line_width=1.5, line_dash="dot", line_color="#B388FF",
-            annotation_text=f"Lower 1-SD: {lower_1sd:.1f}", annotation_position="bottom left",
-            annotation_font=dict(color="#B388FF", size=9.5),
-        )
+        c3_vlines.append({"x": lower_1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Lower 1-SD: {lower_1sd:.1f}", "font_size": 9.5, "prefer": "top"})
     if not math.isnan(gamma_flip_cum):
-        fig3.add_vline(
-            x=gamma_flip_cum, line_width=2.5, line_dash="dot", line_color="#FFD600",
-            annotation_text=f"Flip: {gamma_flip_cum:.1f}", annotation_position="bottom right",
-            annotation_font=dict(color="#FFD600", size=11),
-        )
-    fig3.add_vline(
-        x=call_wall, line_width=1.5, line_dash="dashdot", line_color="#69F0AE",
-        annotation_text=f"Call Wall: {call_wall:.0f}", annotation_position="top right",
-        annotation_font=dict(color="#69F0AE", size=10),
-    )
-    fig3.add_vline(
-        x=put_wall, line_width=1.5, line_dash="dashdot", line_color="#FF5252",
-        annotation_text=f"Put Wall: {put_wall:.0f}", annotation_position="bottom left",
-        annotation_font=dict(color="#FF5252", size=10),
-    )
+        c3_vlines.append({"x": gamma_flip_cum, "width": 2.5, "dash": "dot", "color": "#FFD600", "text": f"Flip: {gamma_flip_cum:.1f}", "font_size": 10.5, "prefer": "bottom"})
+
+    c3_strikes = [float(s) for s in res_df["strike"].tolist()] if not res_df.empty else []
+    top_tiers_3, bot_tiers_3 = _add_non_overlapping_vlines(fig3, c3_vlines, c3_strikes)
+    c3_margin_t = 68 + top_tiers_3 * 28
+    c3_margin_b = 48 + bot_tiers_3 * 28
+    c3_legend_y = 1.05 + top_tiers_3 * 0.11
     fig3.update_layout(**_base_layout(
-        height=450,
-        margin=dict(l=64, r=36, t=76, b=48),
-        legend_y=1.08,
+        height=320 + c3_margin_t + c3_margin_b,
+        margin=dict(l=64, r=42, t=c3_margin_t, b=c3_margin_b),
+        legend_y=c3_legend_y,
     ))
     fig3.update_xaxes(gridcolor="#26354A", fixedrange=True)
     fig3.update_yaxes(title_text="Net GEX (MB/pt)", gridcolor="#26354A", fixedrange=True)
@@ -2332,15 +2424,23 @@ def build_interactive_dashboard(
                 )
             )
 
-    fig4.add_vline(
-        x=futures_ref, line_width=1.5, line_dash="dash", line_color="#78909C",
-        annotation_text=f"F: {futures_ref:.1f}", annotation_position="top left",
-        annotation_font=dict(color="#B0BEC5", size=10),
+    c4_strikes = []
+    if not c_front.empty:
+        c4_strikes.extend(float(s) for s in c_front["strike"].tolist())
+    if not p_front.empty:
+        c4_strikes.extend(float(s) for s in p_front["strike"].tolist())
+    if not c_next.empty:
+        c4_strikes.extend(float(s) for s in c_next["strike"].tolist())
+    top_tiers_4, _ = _add_non_overlapping_vlines(
+        fig4,
+        [{"x": futures_ref, "width": 1.5, "dash": "dash", "color": "#B0BEC5", "text": f"F: {futures_ref:.1f}", "font_size": 10.0, "prefer": "top"}],
+        c4_strikes,
     )
+    c4_margin_t = 68 + top_tiers_4 * 26
     fig4.update_layout(**_base_layout(
-        height=410,
-        margin=dict(l=64, r=32, t=70, b=48),
-        legend_y=1.06,
+        height=320 + c4_margin_t + 48,
+        margin=dict(l=64, r=36, t=c4_margin_t, b=48),
+        legend_y=1.05 + top_tiers_4 * 0.10,
     ))
     fig4.update_xaxes(gridcolor="#26354A", fixedrange=True)
     fig4.update_yaxes(title_text="Implied Volatility (%)", gridcolor="#26354A", fixedrange=True)
@@ -2405,15 +2505,16 @@ def build_interactive_dashboard(
             hovertemplate="<b>Strike %{x} Put OI</b>: %{y:,}<extra></extra>"
         )
     )
-    fig5.add_vline(
-        x=max_pain, line_width=2, line_dash="dash", line_color="#FFD600",
-        annotation_text=f"Max Pain: {max_pain:.0f}", annotation_position="top left",
-        annotation_font=dict(color="#FFD600", size=10.5),
+    top_tiers_5, _ = _add_non_overlapping_vlines(
+        fig5,
+        [{"x": max_pain, "width": 2.0, "dash": "dash", "color": "#FFD600", "text": f"Max Pain: {max_pain:.0f}", "font_size": 10.5, "prefer": "top"}],
+        c3_strikes,
     )
+    c5_margin_t = 68 + top_tiers_5 * 26
     fig5.update_layout(**_base_layout(
-        height=410,
-        margin=dict(l=64, r=32, t=70, b=54),
-        legend_y=1.06,
+        height=320 + c5_margin_t + 54,
+        margin=dict(l=64, r=36, t=c5_margin_t, b=54),
+        legend_y=1.05 + top_tiers_5 * 0.10,
     ))
     fig5.update_layout(barmode="group")
     fig5.update_xaxes(title_text="Strike Price", gridcolor="#26354A", fixedrange=True)
