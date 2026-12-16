@@ -42,6 +42,7 @@ from plotly.subplots import make_subplots
 from tfex_common.calendar import (  # noqa: E402
     get_penultimate_business_day,
     get_series_expiry_date,
+    is_trading_day,
 )
 from tfex_common.constants import (  # noqa: E402
     BKK_TZ,
@@ -2949,6 +2950,15 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         print("[ERROR] TURSO_DATABASE_URL or TURSO_AUTH_TOKEN not configured.")
         print("Tip: Use --test to run with mock data and verify the Thai trading plan format.")
         sys.exit(1)
+
+    # 1.5 Calendar Holiday & Weekend Guard (BKK local date)
+    today_bkk = start_time.date()
+    if not is_trading_day(today_bkk, holidays=SET_HOLIDAYS) and not force:
+        print(
+            f"[GUARD] Today in BKK ({today_bkk.isoformat()}) is a SET/TFEX market holiday or weekend. "
+            "Halting execution to prevent Telegram notifications. (Use --force to override)."
+        )
+        return
 
     pipeline_url = normalize_turso_url(turso_url)
 

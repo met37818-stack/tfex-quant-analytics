@@ -11,6 +11,7 @@ W8  SET holidays cover 2026-10-16 and warn outside the table
 """
 import io
 import math
+import os
 import unittest
 import warnings
 from contextlib import redirect_stdout
@@ -108,10 +109,11 @@ class TestCalendarTable(unittest.TestCase):
 
     def test_2026_10_16_is_a_holiday(self):
         self.assertIn("2026-10-16", pmr.SET_HOLIDAYS)
+        self.assertIn("2026-12-16", pmr.SET_HOLIDAYS)
 
     def test_holiday_table_matches_sibling_repos_counts(self):
         y2026 = [h for h in pmr.SET_HOLIDAYS if str(h).startswith("2026")]
-        self.assertEqual(len(y2026), 20)
+        self.assertEqual(len(y2026), 21)
 
     def test_year_outside_table_warns(self):
         buf = io.StringIO()
@@ -120,6 +122,36 @@ class TestCalendarTable(unittest.TestCase):
             with redirect_stdout(buf):
                 pmr.get_penultimate_business_day(2031, 3)
         self.assertIn("no data for 2031", buf.getvalue())
+
+    def test_bkk_holiday_halts_before_turso_and_telegram(self):
+        import datetime as _dt
+        fixed_bkk = _dt.datetime(2026, 12, 16, 8, 30, 0, tzinfo=pmr.BKK_TZ)
+
+        class _FixedDateTime(_dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_bkk if tz is not None else fixed_bkk.replace(tzinfo=None)
+
+        env = {
+            "TURSO_DATABASE_URL": "https://example.turso.io",
+            "TURSO_AUTH_TOKEN": "tok",
+            "TELEGRAM_BOT_TOKEN": "tg-tok",
+            "TELEGRAM_CHAT_ID": "12345",
+        }
+        buf = io.StringIO()
+        with (
+            patch.dict(os.environ, env, clear=False),
+            patch.object(pmr.datetime, "datetime", _FixedDateTime),
+            patch.object(pmr, "execute_turso_sql") as mock_sql,
+            patch.object(pmr, "send_telegram_alert") as mock_tg,
+            redirect_stdout(buf),
+        ):
+            pmr.run_premarket_radar(force=False, no_telegram=False, test_mode=False)
+
+        mock_sql.assert_not_called()
+        mock_tg.assert_not_called()
+        self.assertIn("2026-12-16", buf.getvalue())
+        self.assertIn("Halting execution", buf.getvalue())
 
 
 class TestVolumeProfileBucket(unittest.TestCase):

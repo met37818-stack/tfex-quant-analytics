@@ -285,6 +285,7 @@ class TestInRunCachingAndGuard(unittest.TestCase):
         env = {"TURSO_DATABASE_URL": "https://example.turso.io", "TURSO_AUTH_TOKEN": "tok"}
         with (
             patch.dict(os.environ, env, clear=False),
+            patch.object(pmr, "is_trading_day", return_value=True),
             patch.object(pmr, "init_analytics_tables") as mock_init,
             patch.object(pmr, "execute_turso_sql", side_effect=guarded_sql),
             redirect_stdout(io.StringIO()),
@@ -310,6 +311,7 @@ class TestInRunCachingAndGuard(unittest.TestCase):
         env = {"TURSO_DATABASE_URL": "https://example.turso.io", "TURSO_AUTH_TOKEN": "tok"}
         with (
             patch.dict(os.environ, env, clear=False),
+            patch.object(pmr, "is_trading_day", return_value=True),
             patch.object(pmr, "execute_turso_sql", side_effect=fresh_db_sql),
             patch.object(pmr, "init_analytics_tables", wraps=pmr.init_analytics_tables) as mock_init,
             patch.object(pmr, "analyze_foreign_footprint", return_value={
