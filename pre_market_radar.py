@@ -142,6 +142,7 @@ def init_analytics_tables(pipeline_url: str, auth_token: str):
     for idx_sql in (
         "CREATE INDEX IF NOT EXISTS idx_eod_futures_series_ser_date ON eod_futures_series(series, trade_date);",
         "CREATE INDEX IF NOT EXISTS idx_eod_investor_types_cat_date ON eod_investor_types(category, trade_date);",
+        "CREATE INDEX IF NOT EXISTS idx_daily_vp_sym_date ON daily_futures_volume_profile(symbol, trade_date);",
     ):
         try:
             execute_turso_sql(pipeline_url, auth_token, idx_sql)
@@ -153,6 +154,19 @@ def init_analytics_tables(pipeline_url: str, auth_token: str):
 # QUANT & DERIVATIVES MATHEMATICS (BLACK-76 & GREEKS)
 # ==============================================================================
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    """Convert numeric/string values to int safely, treating None/NaN/Inf as default."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return int(num)
+
+
 def black76_price(F: float, K: float, T: float, r: float, sigma: float, option_type: str) -> float:
     """
     Black-76 European futures option pricing model.
@@ -163,40 +177,65 @@ def black76_price(F: float, K: float, T: float, r: float, sigma: float, option_t
     sigma: Volatility (annualized)
     option_type: 'C' (Call) or 'P' (Put)
     """
-    if sigma <= 0.0 or T <= 0.0:
+    opt = str(option_type or "").strip().upper()
+    if (
+        not math.isfinite(F)
+        or not math.isfinite(K)
+        or not math.isfinite(T)
+        or not math.isfinite(r)
+        or not math.isfinite(sigma)
+        or F <= 0.0
+        or K <= 0.0
+    ):
+        return 0.0
+    if T <= 0.0:
+        return max(0.0, (F - K) if opt == 'C' else (K - F))
+    if sigma <= 0.0:
         disc = math.exp(-r * T)
-        return max(0.0, disc * ((F - K) if option_type == 'C' else (K - F)))
+        return max(0.0, disc * ((F - K) if opt == 'C' else (K - F)))
 
     d1 = (math.log(F / K) + 0.5 * sigma * sigma * T) / (sigma * math.sqrt(T))
     d2 = d1 - sigma * math.sqrt(T)
     disc = math.exp(-r * T)
 
-    if option_type == 'C':
+    if opt == 'C':
         return disc * (F * norm.cdf(d1) - K * norm.cdf(d2))
     else:
         return disc * (K * norm.cdf(-d2) - F * norm.cdf(-d1))
 
 def calculate_implied_vol(price: float, F: float, K: float, T: float, r: float, option_type: str) -> float | None:
     """Solve for Black-76 Implied Volatility via Brent's method, capped at 1.50 (150%)."""
-    if price is None or price <= 0.0 or T <= 0.0 or F <= 0.0 or K <= 0.0:
+    opt = str(option_type or "").strip().upper()
+    if (
+        price is None
+        or not math.isfinite(price)
+        or not math.isfinite(F)
+        or not math.isfinite(K)
+        or not math.isfinite(T)
+        or not math.isfinite(r)
+        or price <= 0.0
+        or T <= 0.0
+        or F <= 0.0
+        or K <= 0.0
+    ):
         return None
 
     disc = math.exp(-r * T)
-    intrinsic = max(0.0, disc * ((F - K) if option_type == 'C' else (K - F)))
-    if price <= intrinsic + 1e-4:
+    intrinsic = max(0.0, disc * ((F - K) if opt == 'C' else (K - F)))
+    if price <= intrinsic + 1e-8:
         return None
 
     MAX_IV = 1.50
-    p_high = black76_price(F, K, T, r, MAX_IV, option_type)
+    p_high = black76_price(F, K, T, r, MAX_IV, opt)
     if price >= p_high:
         return None
 
     def obj(sigma):
-        return black76_price(F, K, T, r, sigma, option_type) - price
+        return black76_price(F, K, T, r, sigma, opt) - price
 
     try:
-        iv = float(brentq(obj, 1e-4, MAX_IV, maxiter=100))
-        return iv if 1e-4 <= iv <= MAX_IV else None
+        iv = float(brentq(obj, 1e-6, MAX_IV, maxiter=100))
+        return iv if 1e-6 <= iv <= MAX_IV else None
     except Exception:
         return None
 
@@ -204,8 +243,24 @@ def calculate_black76_greeks(F: float, K: float, T: float, r: float, sigma: floa
     """
     Compute Delta, Gamma, Vega, Theta, Vanna, and Charm under Black-76.
     """
-    if sigma <= 0.0 or T <= 0.0 or F <= 0.0 or K <= 0.0:
+    opt = str(option_type or "").strip().upper()
+    if (
+        not math.isfinite(F)
+        or not math.isfinite(K)
+        or not math.isfinite(T)
+        or not math.isfinite(r)
+        or not math.isfinite(sigma)
+        or F <= 0.0
+        or K <= 0.0
+    ):
         return {"delta": 0.0, "gamma": 0.0, "vega": 0.0, "theta": 0.0, "vanna": 0.0, "charm": 0.0}
+    if T <= 0.0:
+        expiry_delta = (1.0 if F > K else 0.0) if opt == 'C' else (-1.0 if F < K else 0.0)
+        return {"delta": float(expiry_delta), "gamma": 0.0, "vega": 0.0, "theta": 0.0, "vanna": 0.0, "charm": 0.0}
+    if sigma <= 0.0:
+        disc = math.exp(-r * T)
+        det_delta = (disc if F > K else 0.0) if opt == 'C' else (-disc if F < K else 0.0)
+        return {"delta": float(det_delta), "gamma": 0.0, "vega": 0.0, "theta": 0.0, "vanna": 0.0, "charm": 0.0}
 
     sqrt_T = math.sqrt(T)
     d1 = (math.log(F / K) + 0.5 * sigma * sigma * T) / (sigma * sqrt_T)
@@ -216,7 +271,7 @@ def calculate_black76_greeks(F: float, K: float, T: float, r: float, sigma: floa
     gamma = (disc * pdf_d1) / (F * sigma * sqrt_T)
     vega_1pct = (F * disc * pdf_d1 * sqrt_T) * 0.01
 
-    if option_type == 'C':
+    if opt == 'C':
         delta = disc * norm.cdf(d1)
         # theta = -dPrice/dT. dPrice/dT = +[F·disc·n(d1)·sigma/(2√T)] - r·Price,
         # so the discount term carries a PLUS sign here (checked against a
@@ -275,24 +330,32 @@ def analyze_options_greeks_edge(
             _, rows = execute_turso_sql(pipeline_url, auth_token, sql, [trade_date, underlying, front_series])
             skipped_greeks_rows = 0
             for r in rows:
-                if all(r[idx] is not None for idx in range(2, 10)):
+                if all(r[idx] is not None and math.isfinite(float(r[idx])) for idx in range(2, 10)):
+                    otype = str(r[1]).strip().upper()
+                    strike_k = float(r[2])
+                    iv_val = float(r[3])
+                    theta_val = float(r[6])
+                    if futures_ref > 0 and T_front > 0 and iv_val > 0:
+                        theta_val = calculate_black76_greeks(
+                            futures_ref, strike_k, T_front, thor_rate, iv_val, otype
+                        )["theta"]
                     greeks_records.append({
                         "symbol": str(r[0]),
-                        "option_type": str(r[1]).upper(),
-                        "strike": float(r[2]),
-                        "iv": float(r[3]),
+                        "option_type": otype,
+                        "strike": strike_k,
+                        "iv": iv_val,
                         "delta": float(r[4]),
                         "gamma": float(r[5]),
-                        "theta": float(r[6]),
+                        "theta": theta_val,
                         "vega": float(r[7]),
                         "vanna": float(r[8]),
                         "charm": float(r[9]),
-                        "oi": int(r[10]) if r[10] else 0
+                        "oi": _safe_int(r[10]),
                     })
                 else:
                     skipped_greeks_rows += 1
             if skipped_greeks_rows:
-                print(f"[GREEKS EDGE] Warning: skipped {skipped_greeks_rows} incomplete eod_options_greeks rows with NULL fields.")
+                print(f"[GREEKS EDGE] Warning: skipped {skipped_greeks_rows} incomplete eod_options_greeks rows with NULL/non-finite fields.")
         except Exception as e:
             print(f"[GREEKS EDGE] Warning: failed checking eod_options_greeks: {e}")
 
@@ -300,9 +363,13 @@ def analyze_options_greeks_edge(
     if not greeks_records and front_opts_df is not None and not front_opts_df.empty:
         for _, row in front_opts_df.iterrows():
             k = float(row["strike"])
-            otype = str(row["option_type"]).upper()
-            oi = int(row.get("oi", 0)) if row.get("oi") else 0
-            price = float(row["settlement_price"]) if row.get("settlement_price") and row["settlement_price"] > 0 else float(row.get("close", 0) or 0)
+            otype = str(row["option_type"]).strip().upper()
+            oi = _safe_int(row.get("oi"))
+            raw_settle = row.get("settlement_price")
+            raw_close = row.get("close")
+            settle_val = float(raw_settle) if raw_settle is not None and math.isfinite(float(raw_settle)) else 0.0
+            close_val = float(raw_close) if raw_close is not None and math.isfinite(float(raw_close)) else 0.0
+            price = settle_val if settle_val > 0 else close_val
             if price > 0:
                 iv = calculate_implied_vol(price, futures_ref, k, T_front, thor_rate, otype)
                 if iv and iv > 0.0001:
@@ -792,7 +859,7 @@ def analyze_options_footprint(
         f_put_net = 0
         for r in rows_inv:
             cat = str(r[0])
-            val = int(r[1] or 0)
+            val = _safe_int(r[1])
             if "Call" in cat:
                 f_call_net += val
             elif "Put" in cat:
@@ -816,20 +883,20 @@ def analyze_options_footprint(
 
         prev_map = {}
         for r in rows_oprev:
-            otype = str(r[0]).upper()
+            otype = str(r[0]).strip().upper()
             strike = float(r[1])
-            px = float(r[2]) if r[2] is not None else 0.0
-            oi = int(r[3] or 0)
+            px = float(r[2]) if r[2] is not None and math.isfinite(float(r[2])) else 0.0
+            oi = _safe_int(r[3])
             prev_map[(otype, strike)] = {"px": px, "oi": oi}
 
         call_candidates = []
         put_candidates = []
 
         for r in rows_o0:
-            otype = str(r[0]).upper()
+            otype = str(r[0]).strip().upper()
             strike = float(r[1])
-            px_0 = float(r[2]) if r[2] is not None else 0.0
-            oi_0 = int(r[3] or 0)
+            px_0 = float(r[2]) if r[2] is not None and math.isfinite(float(r[2])) else 0.0
+            oi_0 = _safe_int(r[3])
 
             prev_info = prev_map.get((otype, strike), {"px": px_0, "oi": oi_0})
             px_prev = prev_info["px"]
@@ -1175,7 +1242,7 @@ def _aggregate_volume_profile_day(day_rows: List[Any]) -> Dict[float, float]:
             continue
         px = float(r[1]) if r[1] is not None else 0.0
         tot_v = float(r[2])
-        if px <= 0:
+        if not math.isfinite(px) or not math.isfinite(tot_v) or px <= 0:
             continue
         if prev_vol is None:
             delta_v = max(0.0, tot_v)
@@ -1394,7 +1461,11 @@ def compute_volume_profile(
             """
             upsert_params: List[Any] = []
             for dt, raw_cnt, max_ts_val, fp_val, daily_prof in to_upsert:
-                prof_json = json.dumps({str(k): v for k, v in sorted(daily_prof.items())}, separators=(",", ":"))
+                prof_json = json.dumps(
+                    {str(k): v for k, v in sorted(daily_prof.items()) if math.isfinite(k) and math.isfinite(v)},
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
                 upsert_params.extend([dt, front_series, raw_cnt, max_ts_val, fp_val, prof_json, updated_at_bkk])
             execute_turso_sql(pipeline_url, auth_token, upsert_vp_sql, upsert_params)
 
@@ -2130,7 +2201,8 @@ def build_interactive_dashboard(
     upper_1sd: float = None,
     lower_1sd: float = None,
     foreign_footprint: dict = None,
-    vol_time_series: list = None
+    vol_time_series: list = None,
+    write_public_index: bool = True,
 ) -> str:
     """
     Generates a standalone, responsive, mobile-friendly HTML report with 5 independent
@@ -2261,8 +2333,18 @@ def build_interactive_dashboard(
     fig2 = go.Figure()
     if vol_time_series:
         v_dates = [v.get("trade_date") or v.get("date") for v in vol_time_series]
-        v_iv = [v["atm_iv"] * 100.0 if v.get("atm_iv") is not None else None for v in vol_time_series]
-        v_rv = [v["rv_annualized"] * 100.0 if v.get("rv_annualized") is not None else None for v in vol_time_series]
+        v_iv = [
+            float(v["atm_iv"]) * 100.0
+            if v.get("atm_iv") is not None and math.isfinite(float(v["atm_iv"]))
+            else None
+            for v in vol_time_series
+        ]
+        v_rv = [
+            float(v["rv_annualized"]) * 100.0
+            if v.get("rv_annualized") is not None and math.isfinite(float(v["rv_annualized"]))
+            else None
+            for v in vol_time_series
+        ]
 
         fig2.add_trace(
             go.Scatter(
@@ -2302,8 +2384,16 @@ def build_interactive_dashboard(
 
     # Takeaways for Chart 2
     if vol_time_series:
-        valid_iv_pts = [(v.get("trade_date") or v.get("date"), v["atm_iv"] * 100.0) for v in vol_time_series if v.get("atm_iv") is not None]
-        valid_rv_pts = [(v.get("trade_date") or v.get("date"), v["rv_annualized"] * 100.0) for v in vol_time_series if v.get("rv_annualized") is not None]
+        valid_iv_pts = [
+            (v.get("trade_date") or v.get("date"), float(v["atm_iv"]) * 100.0)
+            for v in vol_time_series
+            if v.get("atm_iv") is not None and math.isfinite(float(v["atm_iv"]))
+        ]
+        valid_rv_pts = [
+            (v.get("trade_date") or v.get("date"), float(v["rv_annualized"]) * 100.0)
+            for v in vol_time_series
+            if v.get("rv_annualized") is not None and math.isfinite(float(v["rv_annualized"]))
+        ]
         c2_bullets = []
         if valid_iv_pts:
             iv_d, iv_val = valid_iv_pts[-1]
@@ -2350,7 +2440,7 @@ def build_interactive_dashboard(
         c3_vlines.append({"x": upper_1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Upper 1-SD: {upper_1sd:.1f}", "font_size": 9.5, "prefer": "bottom"})
     if lower_1sd is not None:
         c3_vlines.append({"x": lower_1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Lower 1-SD: {lower_1sd:.1f}", "font_size": 9.5, "prefer": "top"})
-    if not math.isnan(gamma_flip_cum):
+    if gamma_flip_cum is not None and math.isfinite(float(gamma_flip_cum)):
         c3_vlines.append({"x": gamma_flip_cum, "width": 2.5, "dash": "dot", "color": "#FFD600", "text": f"Flip: {gamma_flip_cum:.1f}", "font_size": 10.5, "prefer": "bottom"})
 
     c3_strikes = [float(s) for s in res_df["strike"].tolist()] if not res_df.empty else []
@@ -2369,7 +2459,7 @@ def build_interactive_dashboard(
     # Takeaways for Chart 3
     total_gex_mb = float(res_df["net_gex_mb"].sum()) if not res_df.empty else 0.0
     c3_bullets = []
-    if not math.isnan(gamma_flip_cum):
+    if gamma_flip_cum is not None and math.isfinite(float(gamma_flip_cum)):
         flip_gap = futures_ref - gamma_flip_cum
         if flip_gap >= 0:
             regime_msg = f"<strong>Positive Gamma</strong> (S50 สูงกว่า Flip <code>+{flip_gap:.1f}</code> จุด) — ดีลเลอร์มัก Hedge สวนทาง ช่วยชะลอความผันผวน"
@@ -2721,14 +2811,15 @@ def build_interactive_dashboard(
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(final_html)
 
-    # Save copy to public/index.html for GitHub Pages deployment
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    public_dir = os.path.join(script_dir, "public")
-    os.makedirs(public_dir, exist_ok=True)
-    public_index_path = os.path.join(public_dir, "index.html")
-    with open(public_index_path, "w", encoding="utf-8") as f:
-        f.write(final_html)
-    print(f"[PAGES] Dashboard copy successfully saved to {public_index_path}")
+    if write_public_index:
+        # Save copy to public/index.html for GitHub Pages deployment
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        public_dir = os.path.join(script_dir, "public")
+        os.makedirs(public_dir, exist_ok=True)
+        public_index_path = os.path.join(public_dir, "index.html")
+        with open(public_index_path, "w", encoding="utf-8") as f:
+            f.write(final_html)
+        print(f"[PAGES] Dashboard copy successfully saved to {public_index_path}")
 
     return html_path
 
@@ -2889,7 +2980,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
             res_df=res_df, gamma_flip_cum=gamma_flip_val, call_wall=call_wall, put_wall=put_wall,
             max_pain=max_pain, iv_df_front=pd.DataFrame(), iv_df_next=pd.DataFrame(),
             foreign_regime=flow_regime, upper_1sd=upper_1sd, lower_1sd=lower_1sd,
-            foreign_footprint=mock_foreign_footprint, vol_time_series=mock_vol_time_series
+            foreign_footprint=mock_foreign_footprint, vol_time_series=mock_vol_time_series,
+            write_public_index=False,
         )
 
         now_bkk = datetime.datetime.now(BKK_TZ)
@@ -3071,8 +3163,16 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     print(f"[EXPIRY] {next_series} Expiry: {expiry_next} ({days_to_exp_next:.0f} calendar days, T = {T_next:.4f} yrs)")
 
     # Dynamic Tenor Selection for Front & Next series
-    r_rf_front, tenor_front = select_dynamic_thor_rate(thor_dict, int(days_to_exp_front))
-    r_rf_next, tenor_next = select_dynamic_thor_rate(thor_dict, int(days_to_exp_next))
+    try:
+        r_rf_front, tenor_front = select_dynamic_thor_rate(thor_dict, int(days_to_exp_front))
+    except ValueError as exc:
+        print(f"[THOR] Warning: {exc}; falling back to default r=0.015 (1.50%).")
+        r_rf_front, tenor_front = 0.015, "FALLBACK"
+    try:
+        r_rf_next, tenor_next = select_dynamic_thor_rate(thor_dict, int(days_to_exp_next))
+    except ValueError as exc:
+        print(f"[THOR] Warning: {exc}; falling back to default r=0.015 (1.50%).")
+        r_rf_next, tenor_next = 0.015, "FALLBACK"
     r_rf = r_rf_front
     thor_rate = r_rf_front
     print(f"[STRUCTURE] Front Risk-free Rate (THOR {tenor_front}): {r_rf_front*100.0:.4f}% (r = {r_rf_front:.6f})")
@@ -3104,9 +3204,10 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         if opt["strike"] is None or opt["option_type"] is None:
             front_iv_list.append(None)
             continue
-        p = float(opt["settlement_price"]) if opt["settlement_price"] is not None else 0.0
+        raw_p = opt["settlement_price"]
+        p = float(raw_p) if raw_p is not None and math.isfinite(float(raw_p)) else 0.0
         k = float(opt["strike"])
-        otype = str(opt["option_type"]).upper()
+        otype = str(opt["option_type"]).strip().upper()
         iv = calculate_implied_vol(p, futures_ref, k, T_front, r_rf_front, otype)
         front_iv_list.append(iv)
     front_opts["iv"] = front_iv_list
@@ -3119,9 +3220,10 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         if opt["strike"] is None or opt["option_type"] is None:
             next_iv_list.append(None)
             continue
-        p = float(opt["settlement_price"]) if opt["settlement_price"] is not None else 0.0
+        raw_p = opt["settlement_price"]
+        p = float(raw_p) if raw_p is not None and math.isfinite(float(raw_p)) else 0.0
         k = float(opt["strike"])
-        otype = str(opt["option_type"]).upper()
+        otype = str(opt["option_type"]).strip().upper()
         iv = calculate_implied_vol(p, next_ref, k, T_next, r_rf_next, otype)
         next_iv_list.append(iv)
     next_opts["iv"] = next_iv_list
@@ -3152,12 +3254,13 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     # 6. Strike-Level GEX Profile, Walls, and Max Pain
     gex_records = []
     skipped_gex_strikes = 0
+    front_opt_types = front_opts["option_type"].astype(str).str.strip().str.upper()
     for k in strikes_front:
-        c_item = front_opts[(front_opts["strike"] == k) & (front_opts["option_type"] == "C")]
-        p_item = front_opts[(front_opts["strike"] == k) & (front_opts["option_type"] == "P")]
+        c_item = front_opts[(front_opts["strike"] == k) & (front_opt_types == "C")]
+        p_item = front_opts[(front_opts["strike"] == k) & (front_opt_types == "P")]
 
-        c_oi = int(c_item["oi"].values[0]) if len(c_item) and c_item["oi"].values[0] else 0
-        p_oi = int(p_item["oi"].values[0]) if len(p_item) and p_item["oi"].values[0] else 0
+        c_oi = _safe_int(c_item["oi"].values[0]) if len(c_item) else 0
+        p_oi = _safe_int(p_item["oi"].values[0]) if len(p_item) else 0
 
         c_iv = c_item["iv"].values[0] if len(c_item) else None
         p_iv = p_item["iv"].values[0] if len(p_item) else None
