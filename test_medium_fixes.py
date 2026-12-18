@@ -30,8 +30,11 @@ class TestMediumFixes(unittest.TestCase):
             res = pmr.compute_volume_profile("http://x", "t", "2026-11-20", "S50Z26", {}, 940.0, 900.0, 920.0)
         self.assertEqual(res["warmup_days"], 0)
         self.assertIsNone(res["poc"])
-        self.assertEqual(len(queries), 1)
-        self.assertIn("AND symbol = ?", queries[0])
+        self.assertEqual(len(queries), 2)
+        self.assertIn("FROM daily_futures_volume_profile", queries[0])
+        self.assertIn("symbol = ?", queries[0])
+        self.assertIn("FROM futures_snapshots", queries[1])
+        self.assertIn("AND symbol = ?", queries[1])
 
         # None volume row must be skipped; flat tick (delta_v=0) must not get +1.0
         bars = [

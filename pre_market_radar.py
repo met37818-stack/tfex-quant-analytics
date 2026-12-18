@@ -1281,8 +1281,46 @@ def compute_volume_profile(
     Cross-checks POC/VAH/VAL with Options Walls and Max Pain for Confluence Zones.
     """
     try:
-        # 1. Fetch available trade dates and bar counts in futures_snapshots (bounded to 45 calendar days)
+        # 1. Query cached daily histograms FIRST (bounded to 45 calendar days, < target_date)
         lookback_start = (datetime.date.fromisoformat(target_date) - datetime.timedelta(days=45)).isoformat()
+        cached_profiles: Dict[str, Tuple[int, str, Dict[float, float], Optional[str]]] = {}
+        sql_cache = """
+        SELECT trade_date, bar_count, max_captured_at_bkk, profile_json, fingerprint
+        FROM daily_futures_volume_profile
+        WHERE symbol = ? AND trade_date >= ? AND trade_date < ?
+        ORDER BY trade_date DESC
+        LIMIT ?;
+        """
+        try:
+            _, cache_rows = execute_turso_sql(
+                pipeline_url, auth_token, sql_cache,
+                [front_series, lookback_start, target_date, lookback_days],
+            )
+        except Exception as cache_err:
+            err_msg = str(cache_err).lower()
+            if "no such column" in err_msg or "no such table" in err_msg:
+                cache_rows = []
+            else:
+                raise
+        for cr in cache_rows:
+            if not cr or len(cr) < 4 or cr[0] is None or cr[1] is None or cr[2] is None or cr[3] is None:
+                continue
+            try:
+                parsed = json.loads(str(cr[3]))
+                if isinstance(parsed, dict):
+                    prof = {round(float(k), 1): float(v) for k, v in parsed.items()}
+                    cached_fp = str(cr[4]) if len(cr) >= 5 and cr[4] is not None else None
+                    cached_profiles[str(cr[0])] = (int(cr[1]), str(cr[2]), prof, cached_fp)
+            except (ValueError, TypeError):
+                continue
+
+        # 2. Only scan futures_snapshots for unfinalized dates (t_minus_1 / target_date / gaps)
+        cached_dates = sorted(cached_profiles.keys())
+        if len(cached_dates) >= max(1, lookback_days - 1):
+            counts_start = cached_dates[-1]
+        else:
+            counts_start = lookback_start
+
         sql_counts = """
         SELECT SUBSTR(captured_at_bkk, 1, 10) as dt,
                COUNT(DISTINCT SUBSTR(captured_at_bkk, 1, 16)) as cnt,
@@ -1298,11 +1336,31 @@ def compute_volume_profile(
         """
         _, rows_counts = execute_turso_sql(
             pipeline_url, auth_token, sql_counts,
-            [lookback_start, f"{target_date} 23:59:59", front_series, lookback_days],
+            [counts_start, f"{target_date} 23:59:59", front_series, lookback_days],
         )
 
-        warmup_days = len(rows_counts)
-        valid_days = len([r for r in rows_counts if int(r[1] or 0) >= 310])
+        counts_by_day: Dict[str, Tuple[int, Optional[int], Optional[str], Optional[str]]] = {}
+        for r in rows_counts:
+            dt = str(r[0])
+            cnt = int(r[1] or 0)
+            raw_cnt = int(r[2]) if len(r) >= 4 and r[2] is not None else None
+            max_ts = str(r[3]) if len(r) >= 4 and r[3] is not None else None
+            fp = _format_vp_fingerprint(r[4], r[5]) if len(r) >= 6 else None
+            counts_by_day[dt] = (cnt, raw_cnt, max_ts, fp)
+
+        finalized_prior_dates = [dt for dt in cached_dates if dt < counts_start]
+        all_dates = sorted(set(finalized_prior_dates) | set(counts_by_day.keys()))
+        if len(all_dates) > lookback_days:
+            all_dates = all_dates[-lookback_days:]
+
+        warmup_days = len(all_dates)
+        valid_days = 0
+        for dt in all_dates:
+            if dt in counts_by_day:
+                if counts_by_day[dt][0] >= 310:
+                    valid_days += 1
+            elif dt in cached_profiles and cached_profiles[dt][0] >= 310:
+                valid_days += 1
 
         if warmup_days == 0:
             return {
@@ -1314,45 +1372,14 @@ def compute_volume_profile(
                 "confluence_text": "[NO INTRADAY VOLUME DATA]"
             }
 
-        sorted_counts = sorted(rows_counts, key=lambda x: str(x[0]))
         day_meta: List[Tuple[str, Optional[int], Optional[str], Optional[str]]] = []
-        for r in sorted_counts:
-            dt = str(r[0])
-            raw_cnt = int(r[2]) if len(r) >= 4 and r[2] is not None else None
-            max_ts = str(r[3]) if len(r) >= 4 and r[3] is not None else None
-            fp = _format_vp_fingerprint(r[4], r[5]) if len(r) >= 6 else None
-            day_meta.append((dt, raw_cnt, max_ts, fp))
-
-        # 2. Check cached daily histograms for prior days (never trust cached t_0)
-        prior_dates = [dt for dt, _, _, _ in day_meta if dt != target_date]
-        cached_profiles: Dict[str, Tuple[int, str, Dict[float, float], Optional[str]]] = {}
-        if prior_dates:
-            sql_cache = """
-            SELECT trade_date, bar_count, max_captured_at_bkk, profile_json, fingerprint
-            FROM daily_futures_volume_profile
-            WHERE symbol = ? AND trade_date >= ? AND trade_date < ?;
-            """
-            try:
-                _, cache_rows = execute_turso_sql(
-                    pipeline_url, auth_token, sql_cache,
-                    [front_series, prior_dates[0], target_date],
-                )
-            except Exception as cache_err:
-                if "no such column" in str(cache_err).lower():
-                    cache_rows = []
-                else:
-                    raise
-            for cr in cache_rows:
-                if not cr or len(cr) < 4 or cr[0] is None or cr[1] is None or cr[2] is None or cr[3] is None:
-                    continue
-                try:
-                    parsed = json.loads(str(cr[3]))
-                    if isinstance(parsed, dict):
-                        prof = {round(float(k), 1): float(v) for k, v in parsed.items()}
-                        cached_fp = str(cr[4]) if len(cr) >= 5 and cr[4] is not None else None
-                        cached_profiles[str(cr[0])] = (int(cr[1]), str(cr[2]), prof, cached_fp)
-                except (ValueError, TypeError):
-                    continue
+        for dt in all_dates:
+            if dt in counts_by_day:
+                _, raw_cnt, max_ts, fp = counts_by_day[dt]
+                day_meta.append((dt, raw_cnt, max_ts, fp))
+            else:
+                c_cnt, c_max_ts, _, c_fp = cached_profiles[dt]
+                day_meta.append((dt, c_cnt, c_max_ts, c_fp))
 
         # 3. Partition into cache hits, in-run t0_bars, and missed/stale days to fetch
         vol_by_price: Dict[float, float] = {}
@@ -1376,6 +1403,11 @@ def compute_volume_profile(
                         to_upsert.append((dt, raw_cnt, max_ts, t0_fp, daily_prof))
                 else:
                     dates_to_fetch.append(dt)
+            elif dt not in counts_by_day:
+                cached = cached_profiles[dt]
+                total_bar_rows += cached[0]
+                for k, v in cached[2].items():
+                    vol_by_price[k] = vol_by_price.get(k, 0.0) + v
             else:
                 cached = cached_profiles.get(dt)
                 fp_matches = (fp is None) or (cached is not None and cached[3] == fp)

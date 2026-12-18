@@ -26,15 +26,92 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
                 "http://x", "t", "2026-11-20", "S50Z26", {}, 940.0, 900.0, 920.0
             )
 
-        self.assertEqual(len(seen_sql), 1)
-        sql, args = seen_sql[0]
+        self.assertEqual(len(seen_sql), 2)
+        cache_sql, cache_args = seen_sql[0]
+        self.assertIn("FROM daily_futures_volume_profile", cache_sql)
+        self.assertEqual(cache_args[0], "S50Z26")
+        self.assertEqual(cache_args[1], "2026-10-06")
+        self.assertEqual(cache_args[2], "2026-11-20")
+
+        sql, args = seen_sql[1]
         self.assertIn("captured_at_bkk >= ?", sql)
         self.assertIn("captured_at_bkk <= ?", sql)
         self.assertIn("AND symbol = ?", sql)
-        # 2026-11-20 - 45 days = 2026-10-06
+        # 2026-11-20 - 45 days = 2026-10-06 (cold cache fallback)
         self.assertEqual(args[0], "2026-10-06")
         self.assertEqual(args[1], "2026-11-20 23:59:59")
         self.assertEqual(args[2], "S50Z26")
+
+    def test_steady_state_cache_first_skips_45d_futures_scan(self):
+        # When daily_futures_volume_profile already has >= lookback_days - 1 finalized days,
+        # sql_counts on futures_snapshots must start at the most recent cached date (t_minus_1),
+        # NOT 45 days back.
+        import datetime
+
+        target_date = "2026-11-20"
+        prior_dates = [
+            (datetime.date(2026, 10, 25) + datetime.timedelta(days=i)).isoformat()
+            for i in range(19)
+        ]
+        t_minus_1 = prior_dates[-1]  # 2026-11-12
+        day_json = json.dumps({"920.0": 1000.0})
+        t_minus_1_bars = [
+            (f"{t_minus_1} 09:{45 + i:02d}:00", 920.0, 100.0 + i * 10.0)
+            for i in range(10)
+        ]
+        t_minus_1_fp = pmr._format_vp_fingerprint(
+            sum(b[2] for b in t_minus_1_bars),
+            sum(b[1] for b in t_minus_1_bars),
+        )
+        t_minus_1_json = json.dumps({str(k): v for k, v in pmr._aggregate_volume_profile_day(t_minus_1_bars).items()})
+        t0_bars = [
+            (f"{target_date} 09:{45 + i:02d}:00", 921.0, 50.0 + i * 10.0)
+            for i in range(10)
+        ]
+
+        seen_counts_args = []
+
+        def steady_sql(url, tok, sql, args=None):
+            s = " ".join(sql.split())
+            if "FROM daily_futures_volume_profile" in s:
+                rows = [
+                    [dt, 350, f"{dt} 16:55:00", day_json, "fp"]
+                    for dt in prior_dates[:-1]
+                ]
+                rows.append([
+                    t_minus_1,
+                    10,
+                    f"{t_minus_1} 09:54:00",
+                    t_minus_1_json,
+                    t_minus_1_fp,
+                ])
+                return (["trade_date", "bar_count", "max_captured_at_bkk", "profile_json", "fingerprint"], rows)
+            if "GROUP BY dt" in s:
+                seen_counts_args.append(args)
+                return (
+                    ["dt", "cnt", "raw_count", "max_ts", "sum_vol", "sum_last"],
+                    [
+                        [target_date, 10, 10, f"{target_date} 09:54:00", sum(b[2] for b in t0_bars), sum(b[1] for b in t0_bars)],
+                        [t_minus_1, 10, 10, f"{t_minus_1} 09:54:00", sum(b[2] for b in t_minus_1_bars), sum(b[1] for b in t_minus_1_bars)],
+                    ],
+                )
+            if "FROM futures_snapshots" in s:
+                raise AssertionError("Should not scan futures_snapshots bars on steady-state cache hit!")
+            return ([], [])
+
+        with patch.object(pmr, "execute_turso_sql", side_effect=steady_sql):
+            res = pmr.compute_volume_profile(
+                "http://x", "t", target_date, "S50Z26", {}, 940.0, 900.0, 920.0,
+                lookback_days=20, t0_bars=t0_bars,
+            )
+
+        self.assertEqual(len(seen_counts_args), 1)
+        # Bounded to t_minus_1 .. target_date, NOT 45 days ago (2026-10-06)
+        self.assertEqual(seen_counts_args[0][0], t_minus_1)
+        self.assertEqual(seen_counts_args[0][1], f"{target_date} 23:59:59")
+        self.assertEqual(res["warmup_days"], 20)
+        self.assertEqual(res["valid_days"], 18)
+        self.assertEqual(res["poc"], 920.0)
 
     def test_cache_hit_skips_bar_fetch_and_matches_uncached_result(self):
         day1_bars = [
