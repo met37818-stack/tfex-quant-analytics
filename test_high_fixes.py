@@ -15,7 +15,7 @@ class TestHighFixes(unittest.TestCase):
         call_order = []
         base_sql = _make_sql_mock()
 
-        def tracking_sql(url, tok, sql, args=None):
+        def tracking_sql(url, tok, sql, args=None, **kwargs):
             if "INSERT INTO analytics_premarket_log" in " ".join(sql.split()):
                 call_order.append("db_log")
             return base_sql(url, tok, sql, args)
@@ -70,7 +70,7 @@ class TestHighFixes(unittest.TestCase):
         call_order = []
         base_sql = _make_sql_mock()
 
-        def tracking_sql(url, tok, sql, args=None):
+        def tracking_sql(url, tok, sql, args=None, **kwargs):
             if "INSERT INTO analytics_premarket_log" in " ".join(sql.split()):
                 call_order.append("db_log")
             return base_sql(url, tok, sql, args)

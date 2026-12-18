@@ -26,7 +26,7 @@ def _make_sql_mock(
             ["S50Z26P940", "S50Z26", "P", 940.0, 26.0, 1000, 80],
         ]
 
-    def fake_sql(url, tok, sql, args=None):
+    def fake_sql(url, tok, sql, args=None, **kwargs):
         s = " ".join(sql.split())
         if "SELECT MAX(trade_date) FROM eod_futures_series" in s:
             return (["max_d"], [["2026-11-20"]])

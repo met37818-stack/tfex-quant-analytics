@@ -109,7 +109,7 @@ class TestQ6TrueMBPerPointGEX(unittest.TestCase):
             captured_gex.append(float(kwargs["res_df"]["net_gex_mb"].sum()))
             return "premarket_report_test.html"
 
-        def mock_sql(url, tok, sql, args=None):
+        def mock_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             if "SELECT MAX(trade_date) FROM eod_futures_series" in s:
                 return (["max_d"], [[trade_date]])
@@ -214,7 +214,7 @@ class TestQ11RollAdjustHalfDayAndWallsBeforeIVFilter(unittest.TestCase):
         fp_valid = pmr._format_vp_fingerprint(1000.0, 910.0)
         fp_25 = pmr._format_vp_fingerprint(99999.0, 950.0)
 
-        def vp_sql(url, tok, sql, args=None):
+        def vp_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             if "FROM daily_futures_volume_profile" in s:
                 return (

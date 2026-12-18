@@ -55,8 +55,13 @@ from tfex_common.telegram import send_alert as send_telegram_alert  # noqa: E402
 from tfex_common.thor import select_dynamic_thor_rate  # noqa: E402
 from tfex_common.levels import Level, LevelBook, plan_leg  # noqa: E402
 from tfex_common.report import TELEGRAM_LIMIT, TRUNCATION_NOTICE, rr  # noqa: E402
-from tfex_common.turso import execute_sql as execute_turso_sql  # noqa: E402
-from tfex_common.turso import normalize_url as normalize_turso_url  # noqa: E402
+from tfex_common.turso import (  # noqa: E402
+    execute_pipeline as execute_turso_pipeline,
+    execute_sql as execute_turso_sql,
+    normalize_url as normalize_turso_url,
+    parse_result as parse_turso_result,
+    to_arg as to_turso_arg,
+)
 
 # ==============================================================================
 # CONFIGURATION
@@ -1379,12 +1384,20 @@ def compute_volume_profile(
 
         # 2. Only scan futures_snapshots for unfinalized dates (t_minus_1 / target_date / gaps)
         cached_dates = sorted(cached_profiles.keys())
-        if len(cached_dates) >= max(1, lookback_days - 1):
-            counts_start = cached_dates[-1]
+        prior_cached_dates = [dt for dt in cached_dates if dt < target_date]
+        if prior_cached_dates:
+            counts_start = prior_cached_dates[-1]
         else:
             counts_start = lookback_start
 
-        sql_counts = """
+        if t0_bars is not None:
+            counts_upper_op = "<"
+            counts_end = target_date
+        else:
+            counts_upper_op = "<="
+            counts_end = f"{target_date} 23:59:59"
+
+        sql_counts = f"""
         SELECT SUBSTR(captured_at_bkk, 1, 10) as dt,
                COUNT(DISTINCT SUBSTR(captured_at_bkk, 1, 16)) as cnt,
                COUNT(*) as raw_count,
@@ -1392,14 +1405,15 @@ def compute_volume_profile(
                SUM(COALESCE(volume, 0)) as sum_vol,
                SUM(COALESCE(last, 0)) as sum_last
         FROM futures_snapshots 
-        WHERE captured_at_bkk >= ? AND captured_at_bkk <= ? AND symbol = ?
+        WHERE captured_at_bkk >= ? AND captured_at_bkk {counts_upper_op} ? AND symbol = ?
         GROUP BY dt
         ORDER BY dt DESC 
         LIMIT ?;
         """
         _, rows_counts = execute_turso_sql(
             pipeline_url, auth_token, sql_counts,
-            [counts_start, f"{target_date} 23:59:59", front_series, lookback_days],
+            [counts_start, counts_end, front_series, lookback_days],
+            max_attempts=1,
         )
 
         counts_by_day: Dict[str, Tuple[int, Optional[int], Optional[str], Optional[str]]] = {}
@@ -1410,6 +1424,19 @@ def compute_volume_profile(
             max_ts = str(r[3]) if len(r) >= 4 and r[3] is not None else None
             fp = _format_vp_fingerprint(r[4], r[5]) if len(r) >= 6 else None
             counts_by_day[dt] = (cnt, raw_cnt, max_ts, fp)
+
+        if t0_bars is not None:
+            counts_by_day.pop(target_date, None)
+            if t0_bars:
+                t0_ts = [str(b[0]) for b in t0_bars if b and len(b) >= 1 and b[0] is not None]
+                t0_cnt = len({ts[:16] for ts in t0_ts})
+                t0_raw_cnt = len(t0_bars)
+                t0_max_ts = max(t0_ts) if t0_ts else None
+                t0_fp = _format_vp_fingerprint(
+                    sum(float(b[2] or 0.0) for b in t0_bars),
+                    sum(float(b[1] or 0.0) for b in t0_bars),
+                )
+                counts_by_day[target_date] = (t0_cnt, t0_raw_cnt, t0_max_ts, t0_fp)
 
         finalized_prior_dates = [dt for dt in cached_dates if dt < counts_start]
         all_dates = sorted(set(finalized_prior_dates) | set(counts_by_day.keys()))
@@ -1503,17 +1530,40 @@ def compute_volume_profile(
                 else:
                     ranges.append((dt, d_next))
 
-            range_clauses = " OR ".join(["(captured_at_bkk >= ? AND captured_at_bkk < ?)"] * len(ranges))
-            sql_bars = f"""
+            sql_bars = """
             SELECT captured_at_bkk, last, volume 
             FROM futures_snapshots 
-            WHERE symbol = ? AND ({range_clauses})
+            WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ?
             ORDER BY captured_at_bkk ASC;
             """
-            bar_params: List[Any] = [front_series]
-            for r_start, r_end in ranges:
-                bar_params.extend([r_start, r_end])
-            _, rows_bars = execute_turso_sql(pipeline_url, auth_token, sql_bars, bar_params)
+            if len(ranges) == 1:
+                r_start, r_end = ranges[0]
+                _, rows_bars = execute_turso_sql(
+                    pipeline_url, auth_token, sql_bars,
+                    [front_series, r_start, r_end],
+                    max_attempts=1,
+                )
+            else:
+                requests_list = [
+                    {
+                        "type": "execute",
+                        "stmt": {
+                            "sql": sql_bars.strip(),
+                            "args": [to_turso_arg(a) for a in (front_series, r_start, r_end)],
+                        },
+                    }
+                    for r_start, r_end in ranges
+                ]
+                requests_list.append({"type": "close"})
+                pipeline_results = execute_turso_pipeline(
+                    pipeline_url, auth_token,
+                    requests_list=requests_list,
+                    max_attempts=1,
+                )
+                rows_bars = []
+                for item in pipeline_results[:len(ranges)]:
+                    _, part_rows = parse_turso_result(item)
+                    rows_bars.extend(part_rows)
 
             if rows_bars:
                 total_bar_rows += len(rows_bars)
@@ -3637,6 +3687,7 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         pipeline_url, turso_token,
         "SELECT captured_at_bkk, last, volume FROM futures_snapshots WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk ASC;",
         [front_series, t0_day_start, t0_day_end],
+        max_attempts=1,
     )
 
     print("[INTRADAY] Computing Annualized Realized Volatility (RV) from 1-min bars...")

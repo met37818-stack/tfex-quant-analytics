@@ -22,7 +22,7 @@ class TestMediumFixes(unittest.TestCase):
         # Empty counts for front_series must NOT fall back to symbol-unfiltered query
         queries = []
 
-        def empty_sql(url, tok, sql, args=None):
+        def empty_sql(url, tok, sql, args=None, **kwargs):
             queries.append(" ".join(sql.split()))
             return ([], [])
 
@@ -44,7 +44,7 @@ class TestMediumFixes(unittest.TestCase):
             ("2026-11-20 09:48:00", 922.0, 110.0),   # flat tick: delta_v = 0.0 (not 1.0!)
         ] + [(f"2026-11-20 09:{49 + i:02d}:00", 920.0, 110.0) for i in range(8)]
 
-        def bars_sql(url, tok, sql, args=None):
+        def bars_sql(url, tok, sql, args=None, **kwargs):
             if "GROUP BY dt" in sql:
                 return (["dt", "cnt"], [["2026-11-20", 12]])
             return (["captured_at_bkk", "last", "volume"], bars)

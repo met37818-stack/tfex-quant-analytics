@@ -17,8 +17,8 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
     def test_date_discovery_has_45_day_lower_bound(self):
         seen_sql = []
 
-        def capture_sql(url, tok, sql, args=None):
-            seen_sql.append((" ".join(sql.split()), args))
+        def capture_sql(url, tok, sql, args=None, **kwargs):
+            seen_sql.append((" ".join(sql.split()), args, kwargs))
             return ([], [])
 
         with patch.object(pmr, "execute_turso_sql", side_effect=capture_sql):
@@ -27,13 +27,13 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
             )
 
         self.assertEqual(len(seen_sql), 2)
-        cache_sql, cache_args = seen_sql[0]
+        cache_sql, cache_args, _ = seen_sql[0]
         self.assertIn("FROM daily_futures_volume_profile", cache_sql)
         self.assertEqual(cache_args[0], "S50Z26")
         self.assertEqual(cache_args[1], "2026-10-06")
         self.assertEqual(cache_args[2], "2026-11-20")
 
-        sql, args = seen_sql[1]
+        sql, args, kwargs = seen_sql[1]
         self.assertIn("captured_at_bkk >= ?", sql)
         self.assertIn("captured_at_bkk <= ?", sql)
         self.assertIn("AND symbol = ?", sql)
@@ -41,11 +41,12 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
         self.assertEqual(args[0], "2026-10-06")
         self.assertEqual(args[1], "2026-11-20 23:59:59")
         self.assertEqual(args[2], "S50Z26")
+        self.assertEqual(kwargs.get("max_attempts"), 1)
 
     def test_steady_state_cache_first_skips_45d_futures_scan(self):
-        # When daily_futures_volume_profile already has >= lookback_days - 1 finalized days,
+        # When daily_futures_volume_profile already has cached dates,
         # sql_counts on futures_snapshots must start at the most recent cached date (t_minus_1),
-        # NOT 45 days back.
+        # NOT 45 days back, and exclude t_0 (< target_date) when t0_bars is supplied.
         import datetime
 
         target_date = "2026-11-20"
@@ -69,9 +70,9 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
             for i in range(10)
         ]
 
-        seen_counts_args = []
+        seen_counts = []
 
-        def steady_sql(url, tok, sql, args=None):
+        def steady_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             if "FROM daily_futures_volume_profile" in s:
                 rows = [
@@ -87,11 +88,10 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
                 ])
                 return (["trade_date", "bar_count", "max_captured_at_bkk", "profile_json", "fingerprint"], rows)
             if "GROUP BY dt" in s:
-                seen_counts_args.append(args)
+                seen_counts.append((s, args, kwargs))
                 return (
                     ["dt", "cnt", "raw_count", "max_ts", "sum_vol", "sum_last"],
                     [
-                        [target_date, 10, 10, f"{target_date} 09:54:00", sum(b[2] for b in t0_bars), sum(b[1] for b in t0_bars)],
                         [t_minus_1, 10, 10, f"{t_minus_1} 09:54:00", sum(b[2] for b in t_minus_1_bars), sum(b[1] for b in t_minus_1_bars)],
                     ],
                 )
@@ -105,10 +105,13 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
                 lookback_days=20, t0_bars=t0_bars,
             )
 
-        self.assertEqual(len(seen_counts_args), 1)
-        # Bounded to t_minus_1 .. target_date, NOT 45 days ago (2026-10-06)
-        self.assertEqual(seen_counts_args[0][0], t_minus_1)
-        self.assertEqual(seen_counts_args[0][1], f"{target_date} 23:59:59")
+        self.assertEqual(len(seen_counts), 1)
+        counts_sql, counts_args, counts_kwargs = seen_counts[0]
+        # Bounded to [t_minus_1, target_date) when t0_bars is supplied, NOT 45 days ago
+        self.assertIn("captured_at_bkk < ?", counts_sql)
+        self.assertEqual(counts_args[0], t_minus_1)
+        self.assertEqual(counts_args[1], target_date)
+        self.assertEqual(counts_kwargs.get("max_attempts"), 1)
         self.assertEqual(res["warmup_days"], 20)
         self.assertEqual(res["valid_days"], 18)
         self.assertEqual(res["poc"], 920.0)
@@ -124,7 +127,7 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
         ]
 
         # 1. Uncached baseline run
-        def uncached_sql(url, tok, sql, args=None):
+        def uncached_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             if "GROUP BY dt" in s:
                 return (
@@ -152,14 +155,13 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
         stale_t0_json = json.dumps({"999.0": 999999.0})
         cached_queries = []
 
-        def cached_sql(url, tok, sql, args=None):
+        def cached_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             cached_queries.append((s, args))
             if "GROUP BY dt" in s:
                 return (
                     ["dt", "cnt", "raw_count", "max_ts"],
                     [
-                        ["2026-11-20", 10, 10, "2026-11-20 09:54:00"],
                         ["2026-11-19", 10, 10, "2026-11-19 09:54:00"],
                     ],
                 )
@@ -207,15 +209,15 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
         day19_stale_json = json.dumps({"910.0": 5000.0})
 
         fetched_bar_args = []
+        fetched_bar_kwargs = []
         upserts = []
 
-        def invalidation_sql(url, tok, sql, args=None):
+        def invalidation_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             if "GROUP BY dt" in s:
                 return (
                     ["dt", "cnt", "raw_count", "max_ts"],
                     [
-                        ["2026-11-20", 10, 10, "2026-11-20 09:54:00"],
                         ["2026-11-19", 12, 12, "2026-11-19 09:56:00"],
                         ["2026-11-18", 10, 10, "2026-11-18 09:54:00"],
                     ],
@@ -230,6 +232,7 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
                 )
             if "FROM futures_snapshots" in s:
                 fetched_bar_args.append(args)
+                fetched_bar_kwargs.append(kwargs)
                 return (["captured_at_bkk", "last", "volume"], day19_bars_new)
             if "INSERT INTO daily_futures_volume_profile" in s:
                 upserts.append(args)
@@ -242,9 +245,10 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
                 t0_bars=day20_bars,
             )
 
-        # Only 2026-11-19 should be fetched from futures_snapshots!
+        # Only 2026-11-19 should be fetched from futures_snapshots with max_attempts=1!
         self.assertEqual(len(fetched_bar_args), 1)
         self.assertEqual(fetched_bar_args[0], ["S50Z26", "2026-11-19", "2026-11-20"])
+        self.assertEqual(fetched_bar_kwargs[0].get("max_attempts"), 1)
         # POC must reflect 925.0 from newly backfilled 2026-11-19, NOT stale 910.0
         self.assertEqual(res["poc"], 925.0)
         # Upsert must persist both 2026-11-19 (recomputed) and 2026-11-20 (t_0)
@@ -285,13 +289,12 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
         fetched_bar_args = []
         upserts = []
 
-        def inplace_sql(url, tok, sql, args=None):
+        def inplace_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             if "GROUP BY dt" in s:
                 return (
                     ["dt", "cnt", "raw_count", "max_ts", "sum_vol", "sum_last"],
                     [
-                        ["2026-11-20", 10, 10, "2026-11-20 09:54:00", sum(b[2] for b in day20_bars), sum(b[1] for b in day20_bars)],
                         ["2026-11-19", 10, 10, "2026-11-19 09:54:00", sum_vol_19_new, sum_last_19_new],
                         ["2026-11-18", 10, 10, "2026-11-18 09:54:00", sum(b[2] for b in day18_bars), sum(b[1] for b in day18_bars)],
                     ],
@@ -327,10 +330,138 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
         upserted_fps = {upserts[0][i]: upserts[0][i + 4] for i in range(0, len(upserts[0]), 7)}
         self.assertEqual(upserted_fps, {"2026-11-19": fp19_new, "2026-11-20": fp20})
 
+    def test_qta09_partial_post_roll_cache_anchors_counts_start_to_latest_cached(self):
+        # Post-roll: only 2 cached dates (< lookback_days - 1). counts_start MUST still
+        # anchor to cached_dates[-1] (2026-11-19) instead of falling back 45 days.
+        day18_json = json.dumps({"918.0": 500.0})
+        day19_json = json.dumps({"919.0": 500.0})
+        t0_bars = [
+            (f"2026-11-20 09:{45 + i:02d}:00", 920.0, 100.0 + i * 20.0)
+            for i in range(10)
+        ]
+        seen_counts = []
+
+        def partial_sql(url, tok, sql, args=None, **kwargs):
+            s = " ".join(sql.split())
+            if "FROM daily_futures_volume_profile" in s:
+                return (
+                    ["trade_date", "bar_count", "max_captured_at_bkk", "profile_json", "fingerprint"],
+                    [
+                        ["2026-11-19", 350, "2026-11-19 16:55:00", day19_json, "fp19"],
+                        ["2026-11-18", 350, "2026-11-18 16:55:00", day18_json, "fp18"],
+                    ],
+                )
+            if "GROUP BY dt" in s:
+                seen_counts.append((s, args, kwargs))
+                return (
+                    ["dt", "cnt", "raw_count", "max_ts", "sum_vol", "sum_last"],
+                    [["2026-11-19", 350, 350, "2026-11-19 16:55:00", 500.0, 919.0]],
+                )
+            if "FROM futures_snapshots" in s:
+                # 2026-11-19 fingerprint mismatch will fetch only 2026-11-19
+                return (
+                    ["captured_at_bkk", "last", "volume"],
+                    [(f"2026-11-19 09:{45 + i:02d}:00", 919.0, 50.0 + i * 10.0) for i in range(10)],
+                )
+            return ([], [])
+
+        with patch.object(pmr, "execute_turso_sql", side_effect=partial_sql):
+            res = pmr.compute_volume_profile(
+                "http://x", "t", "2026-11-20", "S50Z26", {}, 940.0, 900.0, 920.0,
+                lookback_days=20, t0_bars=t0_bars,
+            )
+
+        self.assertEqual(len(seen_counts), 1)
+        sql_c, args_c, kw_c = seen_counts[0]
+        self.assertIn("captured_at_bkk < ?", sql_c)
+        self.assertEqual(args_c[0], "2026-11-19")
+        self.assertEqual(args_c[1], "2026-11-20")
+        self.assertEqual(kw_c.get("max_attempts"), 1)
+        self.assertEqual(res["warmup_days"], 3)
+
+    def test_qta04_multi_range_uses_batched_pipeline_without_or(self):
+        # Two non-contiguous missed dates (2026-11-16 and 2026-11-19) must NOT emit
+        # a multi-range OR query; they must batch per-range seeks via execute_turso_pipeline
+        # with max_attempts=1.
+        day16_bars = [
+            (f"2026-11-16 09:{45 + i:02d}:00", 916.0, 100.0 + i * 10.0)
+            for i in range(10)
+        ]
+        day19_bars = [
+            (f"2026-11-19 09:{45 + i:02d}:00", 924.0, 200.0 + i * 50.0)
+            for i in range(10)
+        ]
+
+        def _make_turso_result(rows):
+            return {
+                "type": "ok",
+                "response": {
+                    "result": {
+                        "cols": [{"name": "captured_at_bkk"}, {"name": "last"}, {"name": "volume"}],
+                        "rows": [
+                            [
+                                {"type": "text", "value": r[0]},
+                                {"type": "float", "value": r[1]},
+                                {"type": "float", "value": r[2]},
+                            ]
+                            for r in rows
+                        ],
+                    }
+                },
+            }
+
+        pipeline_calls = []
+
+        def fake_sql(url, tok, sql, args=None, **kwargs):
+            s = " ".join(sql.split())
+            if "FROM daily_futures_volume_profile" in s:
+                return ([], [])
+            if "GROUP BY dt" in s:
+                return (
+                    ["dt", "cnt", "raw_count", "max_ts", "sum_vol", "sum_last"],
+                    [
+                        ["2026-11-19", 10, 10, "2026-11-19 09:54:00", sum(b[2] for b in day19_bars), sum(b[1] for b in day19_bars)],
+                        ["2026-11-16", 10, 10, "2026-11-16 09:54:00", sum(b[2] for b in day16_bars), sum(b[1] for b in day16_bars)],
+                    ],
+                )
+            if "FROM futures_snapshots" in s:
+                raise AssertionError("Multi-range fetch must use execute_turso_pipeline, not execute_turso_sql!")
+            return ([], [])
+
+        def fake_pipeline(url, tok, requests_list=None, **kwargs):
+            pipeline_calls.append((requests_list, kwargs))
+            return [
+                _make_turso_result(day16_bars),
+                _make_turso_result(day19_bars),
+                {"type": "ok", "response": {"type": "close"}},
+            ]
+
+        with (
+            patch.object(pmr, "execute_turso_sql", side_effect=fake_sql),
+            patch.object(pmr, "execute_turso_pipeline", side_effect=fake_pipeline),
+        ):
+            res = pmr.compute_volume_profile(
+                "http://x", "t", "2026-11-20", "S50Z26", {}, 940.0, 900.0, 920.0,
+            )
+
+        self.assertEqual(len(pipeline_calls), 1)
+        reqs, kw = pipeline_calls[0]
+        self.assertEqual(kw.get("max_attempts"), 1)
+        # 2 range execute statements + 1 close
+        self.assertEqual(len(reqs), 3)
+        self.assertEqual(reqs[-1]["type"], "close")
+        for req, (exp_start, exp_end) in zip(reqs[:2], [("2026-11-16", "2026-11-17"), ("2026-11-19", "2026-11-20")]):
+            stmt_sql = " ".join(req["stmt"]["sql"].split())
+            self.assertNotIn(" OR ", stmt_sql)
+            self.assertIn("WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ?", stmt_sql)
+            arg_vals = [a["value"] for a in req["stmt"]["args"]]
+            self.assertEqual(arg_vals, ["S50Z26", exp_start, exp_end])
+        self.assertEqual(res["poc"], 924.0)
+
     def test_init_analytics_tables_migrates_existing_vp_table_without_fingerprint(self):
         executed = []
 
-        def migrate_sql(url, tok, sql, args=None):
+        def migrate_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             executed.append(s)
             if "PRAGMA table_info(daily_futures_volume_profile)" in s:
@@ -350,7 +481,7 @@ class TestInRunCachingAndGuard(unittest.TestCase):
     def test_duplicate_guard_skips_init_and_uses_single_session_query(self):
         queries = []
 
-        def guarded_sql(url, tok, sql, args=None):
+        def guarded_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             queries.append(s)
             if "SELECT DISTINCT trade_date FROM eod_futures_series" in s:
@@ -378,12 +509,12 @@ class TestInRunCachingAndGuard(unittest.TestCase):
         base_sql = _make_sql_mock()
         seen_sql = []
 
-        def fresh_db_sql(url, tok, sql, args=None):
+        def fresh_db_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
             seen_sql.append(s)
             if "SELECT sent_at_bkk FROM analytics_premarket_log" in s:
                 raise RuntimeError("Turso SQL error: no such table: analytics_premarket_log")
-            return base_sql(url, tok, sql, args)
+            return base_sql(url, tok, sql, args, **kwargs)
 
         env = {"TURSO_DATABASE_URL": "https://example.turso.io", "TURSO_AUTH_TOKEN": "tok"}
         with (
@@ -422,9 +553,9 @@ class TestInRunCachingAndGuard(unittest.TestCase):
             for i in range(10)
         ]
 
-        def tracking_sql(url, tok, sql, args=None):
+        def tracking_sql(url, tok, sql, args=None, **kwargs):
             s = " ".join(sql.split())
-            seen_sql.append((s, args))
+            seen_sql.append((s, args, kwargs))
             if "SELECT captured_at_bkk, last, volume FROM futures_snapshots" in s:
                 return (["captured_at_bkk", "last", "volume"], t0_bars)
             if "SELECT captured_at_bkk, last FROM spot_snapshots" in s:
@@ -436,7 +567,7 @@ class TestInRunCachingAndGuard(unittest.TestCase):
                 # Only t_minus_1 should be queried here; t_0 must come from front_opts
                 self.assertEqual(args[0], "2026-11-19")
                 return (["option_type", "strike", "settlement_price", "oi"], [["C", 920.0, 13.0, 2400]])
-            return base_sql(url, tok, sql, args)
+            return base_sql(url, tok, sql, args, **kwargs)
 
         env = {"TURSO_DATABASE_URL": "https://example.turso.io", "TURSO_AUTH_TOKEN": "tok"}
         with (
@@ -456,22 +587,23 @@ class TestInRunCachingAndGuard(unittest.TestCase):
         ):
             pmr.run_premarket_radar(force=True, no_telegram=True, test_mode=False)
 
-        # t_0 futures_snapshots full-day fetch must happen exactly ONCE
+        # t_0 futures_snapshots full-day fetch must happen exactly ONCE with max_attempts=1
         t0_fut_fetches = [
-            q for q, _ in seen_sql
+            (q, kw) for q, _, kw in seen_sql
             if "SELECT captured_at_bkk, last, volume FROM futures_snapshots" in q
         ]
         self.assertEqual(len(t0_fut_fetches), 1)
+        self.assertEqual(t0_fut_fetches[0][1].get("max_attempts"), 1)
         # Neither compute_intraday_rv nor analyze_late_session_flow should issue 2-col futures_snapshots queries
         two_col_fut_fetches = [
-            q for q, _ in seen_sql
+            q for q, _, _ in seen_sql
             if "SELECT captured_at_bkk, last FROM futures_snapshots" in q
         ]
         self.assertEqual(len(two_col_fut_fetches), 0)
         # No standalone SELECT MAX(trade_date) FROM eod_futures_series
-        self.assertFalse(any("SELECT MAX(trade_date)" in q for q, _ in seen_sql))
+        self.assertFalse(any("SELECT MAX(trade_date)" in q for q, _, _ in seen_sql))
         # daily_futures_volume_profile DDL must be created by init_analytics_tables
-        self.assertTrue(any("CREATE TABLE IF NOT EXISTS daily_futures_volume_profile" in q for q, _ in seen_sql))
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS daily_futures_volume_profile" in q for q, _, _ in seen_sql))
 
     def test_helper_functions_with_in_run_args_match_db_paths(self):
         t0_bars = [
