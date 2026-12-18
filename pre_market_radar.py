@@ -79,6 +79,15 @@ OPTIONS_INTENT_DIV_MULT = 1.5
 # Volume profile needs real history before POC/VA mean anything.
 VOLUME_PROFILE_MIN_DAYS = 5
 
+# Realistic TFEX S50 futures round-turn friction (index points):
+# ~0.30 pts round-turn exchange/clearing/broker/VAT fees + ~0.20 pts half-spread slippage.
+TFEX_FUTURES_ROUND_TURN_FEE_PTS = 0.30
+TFEX_FUTURES_HALF_SPREAD_SLIP_PTS = 0.20
+TFEX_FUTURES_FRICTION_PTS = TFEX_FUTURES_ROUND_TURN_FEE_PTS + TFEX_FUTURES_HALF_SPREAD_SLIP_PTS
+
+# Minimum IV - RV spread (vol points) required to clear option bid-ask spreads & fees.
+IV_RV_SHORT_PREMIUM_MIN_SPREAD_PTS = 3.0
+
 
 
 def init_analytics_tables(pipeline_url: str, auth_token: str):
@@ -551,6 +560,40 @@ def decompose_smart_money(foreign_net: int, delta_oi: int, total_oi: int = None)
 
     return regime, emoji, th_desc
 
+
+def compute_structural_walls_and_max_pain(front_opts: pd.DataFrame) -> Tuple[float, float, float, pd.DataFrame]:
+    """
+    Compute Call Wall, Put Wall, and Max Pain directly from all strikes in `front_opts`
+    BEFORE filtering out NaN-IV strikes, so deep-ITM or 0-settlement high-OI strikes are
+    never silently dropped from structural walls or Max Pain.
+    """
+    strikes_front = sorted(front_opts["strike"].dropna().unique())
+    front_opt_types = front_opts["option_type"].astype(str).str.strip().str.upper()
+
+    oi_records = []
+    for k in strikes_front:
+        c_rows = front_opts[(front_opts["strike"] == k) & (front_opt_types == "C")]
+        p_rows = front_opts[(front_opts["strike"] == k) & (front_opt_types == "P")]
+        c_oi = sum(_safe_int(v) for v in c_rows["oi"].values) if len(c_rows) else 0
+        p_oi = sum(_safe_int(v) for v in p_rows["oi"].values) if len(p_rows) else 0
+        oi_records.append({"strike": float(k), "call_oi": c_oi, "put_oi": p_oi})
+
+    oi_df = pd.DataFrame(oi_records)
+    call_wall = float(oi_df.loc[oi_df["call_oi"].idxmax()]["strike"])
+    put_wall = float(oi_df.loc[oi_df["put_oi"].idxmax()]["strike"])
+
+    pain_payouts = []
+    for s_eval in strikes_front:
+        total_payout = 0.0
+        for r_k in oi_records:
+            total_payout += max(0.0, s_eval - r_k["strike"]) * r_k["call_oi"] * CONTRACT_MULTIPLIER
+            total_payout += max(0.0, r_k["strike"] - s_eval) * r_k["put_oi"] * CONTRACT_MULTIPLIER
+        pain_payouts.append((s_eval, total_payout))
+    max_pain = float(min(pain_payouts, key=lambda x: x[1])[0])
+
+    return call_wall, put_wall, max_pain, oi_df
+
+
 def resolve_tactical_levels(res_df: pd.DataFrame, futures_ref: float, call_wall: float, put_wall: float) -> dict:
     """
     Identifies intraday nearest active strikes around current price (Spot ± 25 points).
@@ -689,9 +732,24 @@ def analyze_foreign_footprint(
             LIMIT ?;
             """
             _, rows_fb = execute_turso_sql(pipeline_url, auth_token, sql_fb, [min_inv_date, target_date, lookback_days * 10])
+            fb_best: Dict[str, float] = {}
             for r in rows_fb:
-                if r[0] not in px_dict and r[1] is not None:
-                    px_dict[r[0]] = float(r[1])
+                if r[0] is not None and r[1] is not None and r[0] not in fb_best:
+                    fb_best[r[0]] = float(r[1])
+
+            # Compute roll spread on the earliest overlap date where front_series and the
+            # prior highest-OI contract both have settlement prices, so splicing does not
+            # inject an artificial roll gap into cost basis or 5-day divergence.
+            roll_spread = 0.0
+            overlap_dates = sorted(dt for dt in px_dict if dt in fb_best)
+            if overlap_dates:
+                d_overlap = overlap_dates[0]
+                if abs(px_dict[d_overlap] - fb_best[d_overlap]) > 1e-6:
+                    roll_spread = px_dict[d_overlap] - fb_best[d_overlap]
+
+            for dt, fb_px in fb_best.items():
+                if dt not in px_dict:
+                    px_dict[dt] = fb_px + roll_spread
 
         # Align chronological order (oldest to newest), skipping dates with no settlement price
         records = []
@@ -1091,10 +1149,14 @@ def resample_cdc_to_1min_prices(raw_rows: List[Any], trade_date: str) -> List[fl
         grid.append(cur.strftime("%Y-%m-%d %H:%M:00"))
         cur += datetime.timedelta(minutes=1)
 
-    # Forward fill prices across the continuous 355-minute grid
+    # Forward fill prices across the continuous grid up to the last observed timestamp
+    # (never pad 0.0-return bars after a half-day / early close)
+    max_observed_ts = max(observed_by_minute.keys())
     resampled_prices: List[float] = []
     last_known = None
     for m_ts in grid:
+        if m_ts > max_observed_ts:
+            break
         if m_ts in observed_by_minute:
             last_known = observed_by_minute[m_ts]
         if last_known is not None:
@@ -1199,16 +1261,17 @@ def compute_intraday_rv(
             "error": str(e)
         }
 
-    # 2. Persist / UPSERT to daily_realized_vol (fail loudly on DB write errors)
-    upsert_sql = """
-    INSERT INTO daily_realized_vol (trade_date, rv_annualized, bar_count, updated_at_bkk)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(trade_date) DO UPDATE SET
-        rv_annualized = excluded.rv_annualized,
-        bar_count = excluded.bar_count,
-        updated_at_bkk = excluded.updated_at_bkk;
-    """
-    execute_turso_sql(pipeline_url, auth_token, upsert_sql, [trade_date, rv_annualized, bar_count, updated_at_bkk])
+    # 2. Persist / UPSERT to daily_realized_vol only for full trading days (half-day guard: bar_count >= 310)
+    if is_valid_rv:
+        upsert_sql = """
+        INSERT INTO daily_realized_vol (trade_date, rv_annualized, bar_count, updated_at_bkk)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(trade_date) DO UPDATE SET
+            rv_annualized = excluded.rv_annualized,
+            bar_count = excluded.bar_count,
+            updated_at_bkk = excluded.updated_at_bkk;
+        """
+        execute_turso_sql(pipeline_url, auth_token, upsert_sql, [trade_date, rv_annualized, bar_count, updated_at_bkk])
 
     # 3. Compare RV vs ATM IV
     if atm_iv is not None and atm_iv > 0:
@@ -1375,11 +1438,16 @@ def compute_volume_profile(
         day_meta: List[Tuple[str, Optional[int], Optional[str], Optional[str]]] = []
         for dt in all_dates:
             if dt in counts_by_day:
-                _, raw_cnt, max_ts, fp = counts_by_day[dt]
-                day_meta.append((dt, raw_cnt, max_ts, fp))
+                day_bar_cnt, raw_cnt, max_ts, fp = counts_by_day[dt]
             else:
-                c_cnt, c_max_ts, _, c_fp = cached_profiles[dt]
-                day_meta.append((dt, c_cnt, c_max_ts, c_fp))
+                day_bar_cnt, c_max_ts, _, c_fp = cached_profiles[dt]
+                raw_cnt, max_ts, fp = day_bar_cnt, c_max_ts, c_fp
+            # Guard roll-gap / pre-roll distortion: once front_series has at least one full
+            # trading day (valid_days > 0), exclude illiquid historical days (< 310 bars)
+            # from the prior back-month period.
+            if valid_days > 0 and dt < target_date and day_bar_cnt < 310:
+                continue
+            day_meta.append((dt, raw_cnt, max_ts, fp))
 
         # 3. Partition into cache hits, in-run t0_bars, and missed/stale days to fetch
         vol_by_price: Dict[float, float] = {}
@@ -1782,12 +1850,35 @@ def _short_thai_date(iso_date) -> str:
     return f"{dt.day} {_THAI_MONTHS[dt.month - 1]}"
 
 
+def _net_rr(
+    target: float,
+    entry: float,
+    stop: float,
+    friction_pts: float = TFEX_FUTURES_FRICTION_PTS,
+) -> str:
+    """
+    Net Risk:Reward after deducting round-turn TFEX fees + half-spread slippage.
+    Delegates structural validation to `rr()` first, then adjusts reward/risk.
+    """
+    if rr(target=target, entry=entry, stop=stop) == "n/a":
+        return "n/a"
+    t = float(target)
+    e = float(entry)
+    s = float(stop)
+    cost = max(0.0, float(friction_pts))
+    net_reward = max(0.0, abs(t - e) - cost)
+    net_risk = abs(e - s) + cost
+    if net_risk <= 0:
+        return "n/a"
+    return f"1:{net_reward / net_risk:.1f}"
+
+
 def _has_low_rr(side: str, entry_lo: float, entry_hi: float, stop: float, targets: list[float]) -> bool:
-    """Return True if any target in a trade leg has R:R < 1.0."""
+    """Return True if any target in a trade leg has net R:R < 1.0 (after fees & slippage)."""
     is_long = side.strip().lower() == "long"
     entry_ref = max(entry_lo, entry_hi) if is_long else min(entry_lo, entry_hi)
     for t in targets:
-        ratio_str = rr(target=t, entry=entry_ref, stop=stop)
+        ratio_str = _net_rr(target=t, entry=entry_ref, stop=stop)
         if ratio_str.startswith("1:"):
             try:
                 if float(ratio_str.split(":", 1)[1]) < 1.0:
@@ -1901,7 +1992,7 @@ def generate_thai_trading_playbook(
         tp_parts = []
         low_rr = False
         for t in targets:
-            ratio_str = rr(t, entry_ref, stop)
+            ratio_str = _net_rr(t, entry_ref, stop)
             if ratio_str != "n/a":
                 try:
                     if float(ratio_str.split(":")[1]) < 1.0:
@@ -2437,8 +2528,16 @@ def build_interactive_dashboard(
             c2_bullets.append(f"<strong>Daily RV:</strong> ยังไม่มีวันที่ผ่านเกณฑ์ ≥310 bars จากทั้งหมด <code>{len(vol_time_series)}</code> วัน")
         if valid_iv_pts and valid_rv_pts:
             spread = valid_iv_pts[-1][1] - valid_rv_pts[-1][1]
-            if spread > 0.5:
-                spread_msg = f"IV สูงกว่า RV (<code>{spread:+.2f}%</code>) — Options มี Risk Premium สูงกว่าการแกว่งจริง เอื้อต่อกลยุทธ์ขาย Premium / เทรดในกรอบ"
+            if spread >= IV_RV_SHORT_PREMIUM_MIN_SPREAD_PTS:
+                spread_msg = (
+                    f"IV สูงกว่า RV (<code>{spread:+.2f}%</code> ≥ +{IV_RV_SHORT_PREMIUM_MIN_SPREAD_PTS:.1f} vol pts) "
+                    f"— Options มี Risk Premium สูงพอชดเชย Bid-Ask Spread/ค่าธรรมเนียม เอื้อต่อกลยุทธ์ขาย Premium / เทรดในกรอบ"
+                )
+            elif spread > 0.5:
+                spread_msg = (
+                    f"IV สูงกว่า RV เล็กน้อย (<code>{spread:+.2f}%</code> &lt; +{IV_RV_SHORT_PREMIUM_MIN_SPREAD_PTS:.1f} vol pts) "
+                    f"— ส่วนต่างยังไม่คุ้ม Bid-Ask Spread และค่าธรรมเนียมสำหรับการขาย Premium"
+                )
             elif spread < -0.5:
                 spread_msg = f"IV ต่ำกว่า RV (<code>{spread:+.2f}%</code>) — ตลาดจริงแกว่งแรงกว่าที่ Options ประเมินไว้ ระวังความเสี่ยง Breakout"
             else:
@@ -3284,6 +3383,9 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         lower_1sd = None
 
     # 6. Strike-Level GEX Profile, Walls, and Max Pain
+    # Compute structural walls & Max Pain from all front_opts strikes BEFORE filtering NaN-IV strikes.
+    call_wall, put_wall, max_pain, oi_df = compute_structural_walls_and_max_pain(front_opts)
+
     gex_records = []
     skipped_gex_strikes = 0
     front_opt_types = front_opts["option_type"].astype(str).str.strip().str.upper()
@@ -3306,9 +3408,9 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         greeks = calculate_black76_greeks(futures_ref, k, T_front, r_rf, sigma_k, "C")
         gamma_k = greeks["gamma"]
 
-        # GEX (Million THB per 1-point move)
-        call_gex = gamma_k * c_oi * CONTRACT_MULTIPLIER * futures_ref / 1e6
-        put_gex = -gamma_k * p_oi * CONTRACT_MULTIPLIER * futures_ref / 1e6
+        # GEX (Million THB per 1-point move: MB/pt)
+        call_gex = gamma_k * c_oi * CONTRACT_MULTIPLIER / 1e6
+        put_gex = -gamma_k * p_oi * CONTRACT_MULTIPLIER / 1e6
         net_gex = call_gex + put_gex
 
         gex_records.append({
@@ -3329,20 +3431,6 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     res_df = pd.DataFrame(gex_records)
     res_df["cum_gex"] = res_df["net_gex_mb"].cumsum()
 
-    # Structural Metrics
-    call_wall = float(res_df.loc[res_df["call_oi"].idxmax()]["strike"])
-    put_wall = float(res_df.loc[res_df["put_oi"].idxmax()]["strike"])
-
-    # Max Pain Strike
-    pain_payouts = []
-    for s_eval in strikes_front:
-        total_payout = 0.0
-        for _, r_k in res_df.iterrows():
-            total_payout += max(0.0, s_eval - r_k["strike"]) * r_k["call_oi"] * CONTRACT_MULTIPLIER
-            total_payout += max(0.0, r_k["strike"] - s_eval) * r_k["put_oi"] * CONTRACT_MULTIPLIER
-        pain_payouts.append((s_eval, total_payout))
-    max_pain = float(min(pain_payouts, key=lambda x: x[1])[0])
-
     # True Gamma Flip Calculation: Search for S where Total_Net_GEX(S) = sum_k(GEX_k(S)) = 0
     # over active grid S in [futures_ref - 75.0, futures_ref + 75.0] in 1.0 pt increments
     s_grid = np.arange(futures_ref - 75.0, futures_ref + 75.0 + 0.5, 1.0)
@@ -3362,8 +3450,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
             d1_s = (math.log(s_eval / k_val) + 0.5 * sig_k * sig_k * T_front) / (sig_k * sqrt_T_front)
             pdf_s = norm.pdf(d1_s)
             gamma_s = (disc_front * pdf_s) / (s_eval * sig_k * sqrt_T_front)
-            # Net GEX(S) in Million THB: gamma_s * (c_oi - p_oi) * CONTRACT_MULTIPLIER * s_eval / 1e6
-            gex_k_s = gamma_s * (c_oi - p_oi) * CONTRACT_MULTIPLIER * s_eval / 1e6
+            # Net GEX(S) in Million THB per 1-point move (MB/pt)
+            gex_k_s = gamma_s * (c_oi - p_oi) * CONTRACT_MULTIPLIER / 1e6
             total_gex_s += gex_k_s
         net_gex_curve.append((s_eval, total_gex_s))
 
@@ -3397,7 +3485,7 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         gamma_zone_title = "Gamma Regime ไม่ชัด (ไม่มีจุด Flip ในกรอบราคาที่ประเมิน)"
         gamma_desc = (
             f"ไม่พบจุดตัด Net GEX ในกรอบราคาที่ประเมิน จึงไม่สามารถบอกได้ว่าดีลเลอร์ "
-            f"Long หรือ Short Gamma (Net GEX รวม {total_net_gex:+.2f} MB/pt) — "
+            f"Long หรือ Short Gamma (Net GEX รวม {total_net_gex:+.3f} MB/pt) — "
             "งดใช้ gamma เป็นเหตุผลในการเข้าเทรด"
         )
     elif abs(futures_ref - gamma_flip_val) <= 3.0:
@@ -3427,11 +3515,11 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     else:
         print(f"[QUANT] 1-Day Expected Move: [UNAVAILABLE]")
     print(f"[QUANT] Tactical Levels   : Sup2={tactical_levels['sup_2']:.0f}, Sup1={tactical_levels['sup_1']:.0f} | Res1={tactical_levels['res_1']:.0f}, Res2={tactical_levels['res_2']:.0f}")
-    print(f"[QUANT] Call Wall         : {call_wall:.0f} (OI: {int(res_df.loc[res_df['strike'] == call_wall, 'call_oi'].values[0]):,})")
-    print(f"[QUANT] Put Wall          : {put_wall:.0f} (OI: {int(res_df.loc[res_df['strike'] == put_wall, 'put_oi'].values[0]):,})")
+    print(f"[QUANT] Call Wall         : {call_wall:.0f} (OI: {int(oi_df.loc[oi_df['strike'] == call_wall, 'call_oi'].values[0]):,})")
+    print(f"[QUANT] Put Wall          : {put_wall:.0f} (OI: {int(oi_df.loc[oi_df['strike'] == put_wall, 'put_oi'].values[0]):,})")
     print(f"[QUANT] Max Pain          : {max_pain:.0f}")
     print(f"[QUANT] Gamma Flip        : {gamma_flip_val:.1f} | Regime: {gamma_zone_title}")
-    print(f"[QUANT] Total Net GEX     : {total_net_gex:+.2f} MB/pt")
+    print(f"[QUANT] Total Net GEX     : {total_net_gex:+.3f} MB/pt")
 
     # 7. Smart Money Flow Decomposition
     _, inv_rows = execute_turso_sql(

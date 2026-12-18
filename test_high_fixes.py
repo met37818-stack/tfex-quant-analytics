@@ -159,7 +159,7 @@ class TestHighFixes(unittest.TestCase):
             res15 = pmr.compute_intraday_rv("http://x", "t", "2026-11-20", "S50Z26", 0.15)
         self.assertEqual(res15["bar_count"], 15)
         self.assertFalse(res15["is_valid_rv"])
-        self.assertEqual(upserted[0][2], 15)
+        self.assertEqual(len(upserted), 0)
 
     def test_high_6_greeks_edge_skips_null_gamma_row_without_discarding_valid_rows(self):
         rows = [
@@ -190,8 +190,17 @@ class TestHighFixes(unittest.TestCase):
             self.assertEqual(vp["confluence_text"], "[VOLUME PROFILE UNAVAILABLE]")
             self.assertIn("error", vp)
 
-        # compute_intraday_rv must fail loudly if daily_realized_vol UPSERT fails
-        ticks = [(f"2026-11-20 09:{45 + i:02d}:00", 920.0 + i * 0.1) for i in range(12)]
+        # compute_intraday_rv must fail loudly if daily_realized_vol UPSERT fails (when bar_count >= 310)
+        import datetime as _dt
+        morning_start = _dt.datetime(2026, 11, 20, 9, 45, 0)
+        afternoon_start = _dt.datetime(2026, 11, 20, 13, 45, 0)
+        ticks = [
+            ((morning_start + _dt.timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S"), 920.0 + i * 0.01)
+            for i in range(165)
+        ] + [
+            ((afternoon_start + _dt.timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S"), 921.65 + i * 0.01)
+            for i in range(160)
+        ]
 
         def fail_upsert_sql(url, tok, sql, args=None):
             if "INSERT INTO daily_realized_vol" in sql:
