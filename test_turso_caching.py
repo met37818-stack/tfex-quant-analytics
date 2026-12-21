@@ -474,6 +474,27 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
             pmr.init_analytics_tables("http://x", "t")
 
         self.assertTrue(any("ALTER TABLE daily_futures_volume_profile ADD COLUMN fingerprint TEXT" in s for s in executed))
+        self.assertTrue(any("ALTER TABLE daily_futures_volume_profile ADD COLUMN minute_count INTEGER" in s for s in executed))
+
+    def test_init_analytics_tables_migrates_minute_count_even_if_fingerprint_duplicates(self):
+        executed = []
+
+        def migrate_sql(url, tok, sql, args=None, **kwargs):
+            s = " ".join(sql.split())
+            executed.append(s)
+            if "PRAGMA table_info(daily_futures_volume_profile)" in s:
+                return (
+                    ["cid", "name", "type"],
+                    [[0, "trade_date", "TEXT"], [1, "symbol", "TEXT"], [2, "bar_count", "INTEGER"]],
+                )
+            if "ALTER TABLE daily_futures_volume_profile ADD COLUMN fingerprint TEXT" in s:
+                raise RuntimeError("duplicate column name: fingerprint")
+            return ([], [])
+
+        with patch.object(pmr, "execute_turso_sql", side_effect=migrate_sql):
+            pmr.init_analytics_tables("http://x", "t")
+
+        self.assertTrue(any("ALTER TABLE daily_futures_volume_profile ADD COLUMN minute_count INTEGER" in s for s in executed))
 
 
 class TestInRunCachingAndGuard(unittest.TestCase):

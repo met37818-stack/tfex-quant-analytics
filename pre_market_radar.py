@@ -162,26 +162,20 @@ def init_analytics_tables(pipeline_url: str, auth_token: str):
     execute_turso_sql(pipeline_url, auth_token, ddl_vp)
 
     # Migrate existing daily_futures_volume_profile tables that predate fingerprint / minute_count columns
-    try:
-        _, vp_cols = execute_turso_sql(
-            pipeline_url, auth_token, "PRAGMA table_info(daily_futures_volume_profile);"
-        )
-        existing_vp_cols = {str(r[1]) for r in vp_cols if len(r) >= 2 and r[1] is not None}
-        if existing_vp_cols and "fingerprint" not in existing_vp_cols:
-            execute_turso_sql(
-                pipeline_url,
-                auth_token,
-                "ALTER TABLE daily_futures_volume_profile ADD COLUMN fingerprint TEXT;",
-            )
-        if existing_vp_cols and "minute_count" not in existing_vp_cols:
-            execute_turso_sql(
-                pipeline_url,
-                auth_token,
-                "ALTER TABLE daily_futures_volume_profile ADD COLUMN minute_count INTEGER;",
-            )
-    except Exception as e:
-        if "duplicate column" not in str(e).lower():
-            raise
+    _, vp_cols = execute_turso_sql(
+        pipeline_url, auth_token, "PRAGMA table_info(daily_futures_volume_profile);"
+    )
+    existing_vp_cols = {str(r[1]) for r in vp_cols if len(r) >= 2 and r[1] is not None}
+    for col_name, col_ddl in (
+        ("fingerprint", "ALTER TABLE daily_futures_volume_profile ADD COLUMN fingerprint TEXT;"),
+        ("minute_count", "ALTER TABLE daily_futures_volume_profile ADD COLUMN minute_count INTEGER;"),
+    ):
+        if existing_vp_cols and col_name not in existing_vp_cols:
+            try:
+                execute_turso_sql(pipeline_url, auth_token, col_ddl)
+            except Exception as e:
+                if "duplicate column" not in str(e).lower():
+                    raise
 
     # Ensure composite indexes on EOD tables exist for bounded lookback queries
     for idx_sql in (
