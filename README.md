@@ -1,135 +1,128 @@
-# TFEX Pre-Market Quant Radar (Phase 1 & 2)
+# tfex-quant-analytics
 
-ระบบวิเคราะห์เชิงปริมาณ (Quantitative Analysis Engine) สำหรับตลาดอนุพันธ์ **TFEX SET50 Index Futures & Options** อัตโนมัติทุกเช้าก่อนตลาดเปิด ออกแบบมาเพื่อสร้าง **"แผนการเทรด SET50 ประจำวัน (ภาษาไทย)"** ที่นำไปใช้ตัดสินใจหน้างานได้ทันที พร้อมบันทึกข้อมูลสถิติ Realized Volatility สู่ Turso Database และส่งรายงานตรงเข้าสู่ **Telegram Channel/Chat** ควบคู่กับไฟล์กราฟอินเทอร์แอคทีฟ Plotly Dashboard (.html)
+เครื่องมือวิเคราะห์ตลาด **TFEX SET50** ก่อนเปิดตลาด (**Pre-market Radar**) ด้วย `pre_market_radar.py` ดึงข้อมูล EOD และ Intraday จากฐานข้อมูล **Turso (libSQL)** มาคำนวณ Gamma Exposure (GEX), Walls, Max Pain, Realized Volatility (RV), Rolling Intraday Volume Profile และสร้างทั้ง **สรุปแผนเทรดบน Telegram** และ **Interactive Plotly Dashboard บน GitHub Pages**
 
 ---
 
-## 📁 โครงสร้างโปรเจกต์ (Project Structure)
+## 1. โครงสร้างโปรเจกต์
 
 ```text
-.
-├── .github/
-│   └── workflows/
-│       └── premarket_radar.yml   # รันอัตโนมัติ 06:45 น. (จันทร์–ศุกร์) บน GitHub Actions
-├── .env.example                  # ตัวอย่าง Environment Variables สำหรับรันทดสอบในเครื่อง
-├── .gitignore                    # ป้องกันการ Commit secret หรือ cache
-├── pre_market_radar.py           # สคริปต์หลักวิเคราะห์ Greeks, GEX, RV, Flow, Profile และส่งแผนเทรด
-├── requirements.txt              # numpy, scipy, pandas, plotly, requests, python-dotenv
-└── README.md                     # เอกสารแนะนำระบบและคู่มือการใช้งาน
+tfex-quant-analytics/
+├── .github/workflows/
+│   ├── premarket_radar.yml     # รัน radar + deploy GitHub Pages (workflow_dispatch + external trigger)
+│   └── tests.yml               # CI: Python 3.11, pytest -q + smoke test (--test --no-telegram)
+├── .env.example                # ตัวอย่างตัวแปรแวดล้อม (ห้าม commit .env)
+├── requirements.txt            # numpy, scipy, pandas, plotly, requests, python-dotenv, tfex-common (SHA pin)
+├── requirements-dev.txt        # + pytest==9.2.0
+├── pre_market_radar.py         # สคริปต์วิเคราะห์หลัก, สร้าง HTML dashboard & Telegram briefing
+├── public/                     # โฟลเดอร์ปลายทางสำหรับ index.html (GitHub Pages, generated)
+└── test_*.py                   # 11 ไฟล์ unit tests รวม 104 tests
 ```
 
----
-
-## 🧭 เสาหลักของแผนการเทรด (5 Core Trading Pillars)
-
-รายงานสรุปทุกเช้าจะแบ่งออกเป็น 5 หัวข้อสำคัญที่กระชับ ชัดเจน และปฏิบัติได้จริง (Actionable):
-
-### 1. 🎯 กรอบวิ่งคาดการณ์วันนี้ (1-Day Expected Move)
-* คำนวณระยะแกว่งตัวทางสถิติ 1 ส่วนเบี่ยงเบนมาตรฐาน (1-SD) อิงตามความผันผวนแฝง ATM (Black-76 Implied Volatility):
-  $$\text{Expected Move}_{1D} = S50 \times \frac{\text{ATM\_IV}}{\sqrt{252}}$$
-* แสดงผล:
-  * **กรอบราคา 1-SD:** $\text{Lower 1-SD} - \text{Upper 1-SD}$ (ระยะแกว่งตัวคาดการณ์ $\pm \text{Points}$)
-  * **ระดับความผันผวน (ATM IV):** ต่ำมาก / ปกติ / สูง
-
-### 2. 🧱 แนวรับ - แนวต้านสำคัญรายวัน (Tactical Key Levels)
-* วิเคราะห์ Open Interest (OI) และ Net GEX เฉพาะโซน Strike รอบราคาปัจจุบัน (**Spot $\pm$ 25 จุด**) เพื่อคัดเลือกแนวรับ-แนวต้านย่อยที่ใช้เทรดจริงระหว่างวัน:
-  * 🔴 **ต้าน 2 / ต้าน 1:** Strike ที่มี Call OI หนาแน่น
-  * 📍 **ราคาปิดล่าสุด / Max Pain:** ระดับราคา Settlement ล่าสุด และจุดดึงดูดของ Options
-  * 🟢 **รับ 1 / รับ 2:** Strike ที่มี Put OI หนาแน่น
-* ระบุกรอบใหญ่ไตรมาส (**Put Wall – Call Wall** และ **Gamma Flip**) ไว้อ้างอิง
-
-### 3. 📊 โครงสร้าง Intraday & ความผันผวน (Warm-up: X/20 วัน)
-* **Realized vs Implied Volatility:**
-  * คำนวณ Log Return ราย 5 นาที (resample จาก 1-min เพื่อลด microstructure noise) พร้อมรวม Overnight Gap $\ln(O_t / C_{t-1})^2$ เพื่อหาค่า **Annualized Realized Volatility (RV)**:
-    $$\text{RV}_{\text{annualized}} = \sqrt{252 \times \left(r_{\text{overnight}}^2 + \sum_{t=1}^M r_{5m,t}^2\right)}$$
-  * บันทึกลงตาราง `daily_realized_vol` ใน Turso (เฉพาะวันเต็ม ≥310 บาร์) เพื่อสะสมชุดข้อมูลสำหรับโมเดล HAR-RV
-  * เปรียบเทียบ **RV vs ATM IV** เพื่อระบุสภาวะตลาด (IV Premium สูง ≥ +3.0 vol pts = เหมาะเทรดในกรอบ / RV ทะลุ IV = ระวัง Breakout)
-* **Intraday Volume Profile (Rolling 20 วันทำการ):**
-  * คำนวณหา **POC (Point of Control)**, **VAH (Value Area High)** และ **VAL (Value Area Low)** ครอบคลุม 70% ของปริมาณการซื้อขายสะสม (แคชรายวันใน `daily_futures_volume_profile`)
-  * จับคู่ Confluence Zones กับแนวรับ-ต้าน Options (Call/Put Wall, Max Pain) ในระยะ $\pm 3$ จุด เพื่อระบุแนวปะทะคอนกรีต
-* **พฤติกรรมราคา & Basis ท้ายตลาด (16:30 – 16:55 น.):**
-  * ตรวจจับการเปลี่ยนแปลงของราคา Futures และค่า Basis ($\text{Futures} - \text{Spot}$) ในช่วง 25 นาทีสุดท้าย เพื่อประเมินแรงไล่ราคาหรือแรงทิ้งสัญญาก่อนตลาดปิด
-
-### 4. 🌊 พฤติกรรมรายใหญ่ (Smart Money Flow & Footprint)
-* **การเคลื่อนไหวรายวัน (Intraday Smart Money Flow):**
-  * แปลงผลนักลงทุนต่างชาติ (**Foreign Net Flow**) เทียบกับอัตราการเปลี่ยนแปลงของสถานะคงค้างรวม (**$\Delta$OI**):
-    * 🟢 **New Long Build-up:** ต่างชาติซื้อสุทธิ + OI เพิ่มขึ้น (สะสมพลังขาขึ้นแท้จริง)
-    * 🟡 **Short Covering:** ต่างชาติซื้อสุทธิ + OI ลดลง (ปิดสัญญา Short เก่า ระวัง Technical Rebound สั้น)
-    * 🔴 **New Short Build-up:** ต่างชาติขายสุทธิ + OI เพิ่มขึ้น (เปิด Short ใหม่ กดดันขาลง)
-    * 🟠 **Long Liquidation:** ต่างชาติขายสุทธิ + OI ลดลง (ปิดทำกำไร/ลดพอร์ต Long)
-  * สรุปยอดซื้อขายสุทธิครบทุกกลุ่ม: ต่างชาติ, สถาบัน, รายย่อย
-* **แกะรอยพอร์ตสะสมและต้นทุนฝรั่ง (Foreign Cumulative Footprint 60 วัน):**
-  * **ยอดสะสมสุทธิ & ต้นทุนเฉลี่ยสะสม (Foreign Cost Basis):** คำนวณแบบ Running Inventory ถ่วงน้ำหนักยอดซื้อขายจริงกับราคา Settlement เพื่อหาต้นทุนเฉลี่ยที่แท้จริง พร้อมประเมินสถานะ กำไร/ขาดทุน
-  * **20-Day Flow Z-Score:** หาก $|Z| \ge 1.5$ จะแจ้งเตือนยอดซื้อ/ขายผิดปกติอย่างมีนัยสำคัญ
-  * **Price-Flow Divergence (5 วัน):** ตรวจจับสัญญาณขัดแย้ง เช่น ราคาขึ้นแต่ฝรั่งเทขาย หรือราคาย่อแต่ฝรั่งดักช้อน
-* **Options Strike Footprint:**
-  * ตรวจจับยอด Options สุทธิของกลุ่มต่างชาติ (Call/Put)
-  * คัดกรอง Strike ที่มี $\Delta$OI สูงสุด พร้อมทิศทาง $\Delta$IV เพื่อระบุเจตนาสถาบัน (Aggressive Buying, Writing / Strike Cap, Downside Hedging, Floor Support)
-
-### 5. ⚔️ กลยุทธ์และแผนการเล่นวันนี้ (Daily Action Plan)
-* **สภาวะตลาด (Dealer Gamma & Institutional Cost Line):**
-  * **Gamma Flip & Net GEX Regime:** ระบุสภาวะตลาดระหว่าง Positive Gamma (ลดความผันผวน / Mean Reversion) และ Negative Gamma (เร่งความผันผวน / Trend Expansion) โดยอิงจากเครื่องหมาย `total_net_gex` ณ ราคาปัจจุบัน
-  * **Institutional Defense Line:** วิเคราะห์ความสัมพันธ์ของราคาปัจจุบันกับต้นทุนเฉลี่ยสะสมฝรั่ง เพื่อใช้เป็นแนวรับ/แนวต้านจิตวิทยา
-* **แผนปฏิบัติการหน้างาน (Compact Telegram Briefing):**
-  * แสดงแผนฝั่ง Long/Short พร้อมจุดเข้า, จุดตัดขาดทุน, เป้าหมาย และ Net R:R หลังหักค่าธรรมเนียม/slippage พร้อมลิงก์ไปยัง GitHub Pages Dashboard
+> **Dependencies หลัก:** `numpy==2.4.6`, `scipy==1.17.1`, `pandas==3.1.1`, `plotly==7.1.0`, `requests==2.34.2`, `python-dotenv==1.2.4` และ `tfex-common @ git+https://github.com/met37818-stack/tfex-common.git@281d4253e718325d55f560632c3380c39f502446`
 
 ---
 
-## 📊 รายงานอินเทอร์แอคทีฟ (Plotly Dashboard บน GitHub Pages)
+## 2. ผลลัพธ์ของระบบ (Outputs)
 
-ระบบจะสร้างไฟล์รายงาน `.html` แบบ Standalone (5 Independent Charts + Key Takeaways) และ Deploy ขึ้น GitHub Pages (`DASHBOARD_URL` override ได้):
-1. **Foreign Futures Flow & Running Cost Basis vs S50 Price:** กระแสเงินต่างชาติรายวันเทียบต้นทุนสะสมและราคา S50
-2. **Volatility Regime (ATM IV vs Valid Daily Realized Volatility):** เทียบ ATM IV กับ Daily RV (≥310 บาร์) ย้อนหลัง
-3. **Net Gamma Exposure (GEX) Profile by Strike:** แสดงแท่ง GEX ราย Strike พร้อมเส้นอ้างอิง Spot, Gamma Flip, Call/Put Wall และ Upper/Lower 1-SD
-4. **Implied Volatility Smile & Skew Curve:** กราฟความผันผวน Call/Put ของ Front Quarter เทียบกับ Next Quarter
-5. **Open Interest Distribution & Max Pain:** แท่งเปรียบเทียบ Call OI vs Put OI (รวม Strike ที่ไม่มี IV) และเส้น Max Pain
+### 2.1 ข้อความสรุปบน Telegram (`generate_thai_trading_playbook`)
+ส่งเป็น **ข้อความ HTML แบบกระชับ 2 ส่วน** (`<= 4,096` ตัวอักษร ตัดแบบ HTML-safe ด้วย `_sanitize_truncated_html`) พร้อมลิงก์ไปยัง `DASHBOARD_URL`:
+1. **`สรุปแผนเทรด (ส่วนสำคัญ)`:**
+   - แผนระดับราคา Tactical Levels รอบ **`Futures Ref ± 25 จุด`** (ขยายได้ถึง `±35 จุด` หรือ strike ถัดไป)
+   - ค่าธรรมเนียมและ slippage ของ Futures ที่ล็อกไว้ในโค้ด: **`0.50 จุด`** (`0.30` round-turn fee + `0.20` half-spread slippage) พร้อมคำเตือน **`⚠️ ไม่คุ้มเสี่ยง`** เมื่อ Net R:R `< 1:1`
+   - Regime การจัดวาง Gamma: `Positive Gamma`, `Neutral / Transitional Gamma` (`|F - flip| <= 3.0`), `Negative Gamma` (เน้นแผน breakout + half-size fade), และ `unknown` (`is_positive_gamma = None` เมื่อไม่พบ flip ในช่วง `[F-75, F+75]`)
+   - เงื่อนไขหยุด/เปลี่ยนแผน (`งดเทรด` / `เปลี่ยนแผน`) และรายการ **`ยังไม่พร้อม`** (ข้อมูลที่ยังไม่ครบ)
+2. **`ข้อมูลประกอบ`:**
+   - ข้อมูลสัญญาถัดไป (`next_series_info`: settlement, spread เทียบ front, % OI รายไตรมาส)
+   - บริบท IV–RV (`rv_context` และข้อความ `±1.0` vol pt; ส่วน `compute_intraday_rv` & Chart 2 ใช้เกณฑ์ `IV Premium ≥ +3.0 vol pts`)
+   - ตัวกรองสัญญาณรบกวน `FLOW_NEUTRAL_OI_PCT = 0.005` (`0.5%` ของ OI)
+   - Rolling Intraday Volume Profile (POC/VAH/VAL) ต้องมีวันเต็ม (`>= 310` นาทีที่ไม่ซ้ำ) อย่างน้อย **`VOLUME_PROFILE_MIN_DAYS = 5`** วันก่อนแสดงผล
 
----
+> **ข้อสังเกต:** ผลวิเคราะห์เชิงลึกบางส่วน เช่น Foreign 60D Cost Basis / Z-Score / 5D Divergence, Strike Footprint (ΔOI/ΔIV), Greeks Edge (25Δ skew/Vanna/Charm) และ Volume Profile Confluence ถูกคำนวณและแสดงใน **Dashboard / stdout** (ไม่ได้พิมพ์ลงข้อความ Telegram ทั้งหมด)
 
-## 🔐 การตั้งค่า Secrets บน GitHub Actions
-
-| Secret Name | คำอธิบาย |
-| :--- | :--- |
-| `TURSO_DATABASE_URL` | URL ของ Turso Database (`libsql://...`) |
-| `TURSO_AUTH_TOKEN` | Auth Token สำหรับเข้าถึง Turso |
-| `TELEGRAM_BOT_TOKEN` | Token บอท Telegram สำหรับแจ้งเตือน |
-| `TELEGRAM_CHAT_ID` | Chat ID ปลายทางที่รับรายงาน |
-
----
-
-## 🚀 วิธีการทดสอบในเครื่อง (Local Run)
-
-1. **ติดตั้ง Dependencies:**
-   ```bash
-   pip install -r requirements.txt      # pin ไว้แล้ว (resolve บน Python 3.11)
-   ```
-
-2. **รันชุดทดสอบ (unit tests):**
-   ```bash
-   pip install -r requirements-dev.txt  # requirements.txt + pytest
-   python -m pytest -q
-   ```
-
-3. **ทดสอบรันด้วยชุดข้อมูลจำลอง (Mock Test Mode):**
-   ```bash
-   python pre_market_radar.py --test --no-telegram
-   ```
-   *(โหมดนี้จะคำนวณและแสดงผลตัวอย่างรายงานแผนเทรดภาษาไทยบนหน้าจอ และใช้เป็น smoke test ใน CI: ถ้าผลลัพธ์ขาดส่วนสำคัญหรือไม่ได้เขียน dashboard จะ `exit 1`)*
-
-4. **รันจริงเชื่อมต่อฐานข้อมูล Turso:**
-   ```bash
-   python pre_market_radar.py --force
-   ```
+### 2.2 Interactive GitHub Pages Dashboard (`public/index.html`)
+- สร้างไฟล์ HTML แบบ standalone ฝัง Plotly.js (`5` กราฟ + กล่อง `Key Takeaways`) และเขียนแบบ atomic ด้วย `tempfile.mkstemp` + `os.replace()` (ทำงานเมื่อ `write_public_index=True` ในโหมดปกติ)
+- ไฟล์ชั่วคราว `premarket_report_{trade_date}.html` (ตรวจรูปแบบด้วย regex `^\d{4}-\d{2}-\d{2}$`) จะถูกลบทิ้งอัตโนมัติใน `finally:` หลังจบงานเสมอ
 
 ---
 
-## 🧩 โค้ดที่ใช้ร่วมกับ repo อื่น (tfex-common)
+## 3. Database Schema, Auto-Migration & Indexes
 
-ปฏิทิน SET / expiry, THOR unit handling, Turso client และ Telegram dispatch ไม่ได้อยู่ในไฟล์นี้แล้ว — import จาก [`tfex-common`](https://github.com/met37818-stack/tfex-common) (ปักหมุด commit SHA ใน `requirements.txt`) เพื่อให้ทั้ง 4 repo ใช้โค้ดชุดเดียวกัน
+### 3.1 ตารางที่สร้างและดูแลโดย `init_analytics_tables()` (รันหลังผ่าน duplicate guard)
 
-## ⚠️ ข้อกำหนดด้านข้อมูล (Fail-Loud Rules)
+| ตาราง | Primary Key | คอลัมน์และหน้าที่ |
+|---|---|---|
+| `analytics_premarket_log` | `trade_date` | `futures_ref`, `atm_iv`, `gamma_flip`, `call_wall`, `put_wall`, `max_pain`, `foreign_regime`, `sent_at_bkk` (กันส่งซ้ำ) |
+| `daily_realized_vol` | `trade_date` | `rv_annualized`, `bar_count`, `updated_at_bkk` (บันทึกเฉพาะวันที่มี `bar_count >= 310`) |
+| `daily_futures_volume_profile` | `(trade_date, symbol)` | `bar_count` (จำนวนแถวดิบ), `minute_count` (จำนวนนาทีไม่ซ้ำสำหรับเช็ก `>= 310`), `max_captured_at_bkk`, `fingerprint` (`"{sum_vol:.6f}\|{sum_last:.6f}"`), `profile_json`, `updated_at_bkk` |
 
-- **THOR ต้องเป็น percent p.a. เท่านั้น** — ระบบหาร 100 แบบไม่มีเงื่อนไข (เดิมเดาจากขนาด ทำให้ THOR 0.45% อ่านเป็น 45% แล้ว IV ที่แก้ได้เพี้ยนไปหลาย vol point) และจะ `raise` ถ้าค่าเกิน `THOR_MAX_PCT = 25.0`
-- **ห้ามสรุปทิศทางจากข้อมูลที่ขาด** — ถ้าคำนวณ 25-Delta IV ได้เพียงฝั่งเดียว `skew_25d` จะเป็น `None` และขึ้น `N/A` (ไม่ใช่ 0.0) และถ้า delta-IV เปลี่ยนไม่ได้ จะรายงาน "งดสรุปเจตนา" แทนการเดาว่าเป็น Call/Put Writing
-- **Turso ล่มชั่วคราวไม่ทำให้ job ตาย** — retry network error และ HTTP 429/5xx (backoff, honour `Retry-After` cap 30s); SQL error ไม่ retry
-- **Telegram ล่มไม่ทำให้ token หลุด** — exception ถูก log เฉพาะชื่อคลาส ไม่ log URL ที่มี bot token
+- **Auto-Migration (`daily_futures_volume_profile`):** ตรวจผ่าน `PRAGMA table_info(daily_futures_volume_profile)` และรัน `ALTER TABLE ... ADD COLUMN` แยก `try/except` ทีละคอลัมน์สำหรับ `fingerprint TEXT` และ `minute_count INTEGER` (จับ `duplicate column` แยกกันเพื่อไม่ให้คอลัมน์แรกชนแล้วข้ามคอลัมน์ที่สอง; แถวเก่าที่ `minute_count IS NULL` จะ fallback ไป `bar_count`)
+- **Composite Indexes ที่สร้างให้อัตโนมัติ (3 ตัว):**
+  - `idx_eod_futures_series_ser_date ON eod_futures_series(series, trade_date)`
+  - `idx_eod_investor_types_cat_date ON eod_investor_types(category, trade_date)`
+  - `idx_daily_vp_sym_date ON daily_futures_volume_profile(symbol, trade_date)`
+- **ตาราง Upstream ที่อ่าน:** `eod_futures_series`, `eod_options_series`, `eod_options_greeks` (มี fallback คำนวณ Black-76 สดหากขาด), `eod_thor_rates`, `eod_investor_types`, `eod_market_stats`, `futures_snapshots`, `spot_snapshots`
+
+---
+
+## 4. Environment Variables
+
+คัดลอก `.env.example` เป็น `.env` (โหลดเฉพาะ `.env` ใน repo นี้เท่านั้น ไม่ไปโหลดจาก sibling repo):
+
+| ตัวแปร | บังคับ | ค่าเริ่มต้น | หมายเหตุ |
+|---|---|---|---|
+| `TURSO_DATABASE_URL` | ใช่ (ยกเว้น `--test`) | `""` | `libsql://...` หรือ `https://...` (ต้องคู่กับ `TURSO_AUTH_TOKEN`) |
+| `TURSO_AUTH_TOKEN` | ใช่ (ยกเว้น `--test`) | `""` | Read/Write JWT token |
+| `TELEGRAM_BOT_TOKEN` | ไม่ | `""` | จำเป็นสำหรับการส่ง Telegram และบันทึก `analytics_premarket_log` (หากไม่ใส่ `--no-telegram`) |
+| `TELEGRAM_CHAT_ID` | ไม่ | `""` | ใช้คู่กับ `TELEGRAM_BOT_TOKEN` |
+| `DASHBOARD_URL` | ไม่ | `https://met37818-stack.github.io/tfex-quant-analytics/` | ต้องขึ้นต้น `https://` ไม่งั้น fallback ค่า default |
+| `FEE_PER_SIDE_THB` *(transitive)* | ไม่ | `20.0` | มาจาก `tfex_common.constants` ตอน import (ต้อง finite `>= 0`); ตัว `pre_market_radar.py` เองใช้ค่าคงที่ `0.50` pts สำหรับ futures friction |
+
+> **พฤติกรรม THOR:** หากค่าดอกเบี้ยใน DB เกิน `THOR_MAX_PCT = 25.0`, `tfex_common.thor` จะ raise `ValueError` แล้ว `pre_market_radar.py` จะจับ error พิมพ์ warning และ fallback ไปใช้ `r = 0.015` (`"FALLBACK"`)
+
+---
+
+## 5. CLI Flags, Execution Guards & ตัวอย่างใช้งาน
+
+`pre_market_radar.py` รองรับ **3 flags** *(**ไม่มี `--date` flag** — วันที่ `t_0` และ `t_minus_1` จะถูกดึงจาก 2 `trade_date` ล่าสุดใน `eod_futures_series` เสมอ)*:
+
+| Flag | ความหมาย |
+|---|---|
+| `--test` | รัน offline ด้วยข้อมูลจำลอง (`S50Z26`/`S50H27`, `futures_ref=918.5`), ไม่แตะ Turso และไม่เขียน `public/index.html`; ตรวจหัวข้อบังคับใน HTML แล้วลบไฟล์ชั่วคราวใน `finally:` |
+| `--no-telegram` | ข้ามการส่ง Telegram: ในโหมดปกติจะ **ยังคง commit `analytics_premarket_log`**; ในโหมด `--test` จะกันไม่ให้ยิงข้อความจำลองออก Telegram จริง |
+| `--force` | ข้าม **ทั้ง** holiday/weekend guard (`is_trading_day`) **และ** duplicate `trade_date` guard (`analytics_premarket_log`) |
+
+**กฎการ commit `analytics_premarket_log`:**
+- ส่ง Telegram สำเร็จ → commit log
+- ส่ง `--no-telegram` → commit log
+- ส่ง Telegram ล้มเหลว → **ไม่ commit log** และ exit `1`
+- ไม่ใส่ `--no-telegram` แต่ **ขาด Telegram credentials** → ข้ามการส่ง **และไม่ commit log**
+
+```bash
+# 1. ทดสอบแบบ offline ปลอดภัย (แนะนำเสมอ — กันส่งแจ้งเตือนจำลองถ้ามี .env)
+python pre_market_radar.py --test --no-telegram
+
+# 2. รันจริงเชื่อม Turso แต่ยังไม่ส่ง Telegram (จะเขียน public/index.html และ commit log)
+python pre_market_radar.py --no-telegram
+
+# 3. บังคับรันใหม่ในวันหยุดหรือวันที่เคยส่งไปแล้ว
+python pre_market_radar.py --force
+
+# 4. รันชุดทดสอบทั้งหมด (11 ไฟล์, 104 tests)
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+> **คำเตือน:** การรัน `python pre_market_radar.py --test` **โดยไม่ใส่ `--no-telegram`** จะส่งข้อความจำลองออก Telegram จริงทันทีหากมี `TELEGRAM_BOT_TOKEN` และ `TELEGRAM_CHAT_ID` อยู่ใน `.env`
+
+---
+
+## 6. GitHub Actions & Security
+
+- **`.github/workflows/premarket_radar.yml`:**
+  - Trigger: **`workflow_dispatch` เท่านั้น** (รับ input `force_run` boolean default `false`; native `schedule` ถูกถอดออกใน commit `690bdef` เพื่อคุมรอบรันผ่าน external trigger เช่น `cron-job.org`)
+  - Concurrency group `"pages"` (`cancel-in-progress: false`), แยก 2 jobs เพื่อ least-privilege และ SHA-pinned Actions:
+    1. `run-radar` (`permissions: contents: read`, `timeout-minutes: 30`): รัน `pre_market_radar.py`, อัปโหลด `public/` artifact และมี fallback Telegram alert (`curl -K -` ผ่าน stdin) เมื่อ failure/cancelled
+    2. `deploy` (`permissions: pages: write, id-token: write`, `environment: github-pages`, `timeout-minutes: 10`): deploy `public/index.html` ขึ้น GitHub Pages
+- **`.github/workflows/tests.yml`:** รัน `python -m pytest -q` และ smoke test `python pre_market_radar.py --test --no-telegram`
+- **Security Hardening:** `_redact_err()` ซ่อน URL/JWT/Bearer/bot token/secret ใน log, escape HTML ทุกฟิลด์ด้วย `html.escape` / `_esc_html`, และตรวจรูปแบบ `trade_date` ด้วย regex ก่อนตั้งชื่อไฟล์
