@@ -74,14 +74,6 @@ class TestCDCResampler(unittest.TestCase):
 
     @patch("pre_market_radar.execute_turso_sql")
     def test_compute_intraday_rv_insufficient_bars_returns_none(self, mock_sql):
-        # Return only 3 ticks (insufficient for 10 bars)
-        mock_sql.return_value = (None, [
-            ("2026-11-19 09:45:00", 920.0),
-            ("2026-11-19 09:46:00", 920.5),
-            ("2026-11-19 09:47:00", 921.0),
-        ])
-        # Note: resample_cdc_to_1min_prices on a full trade_date creates 325 grid points if start/end match,
-        # but if we pass empty rows, prices will be empty (< 10)
         mock_sql.return_value = (None, [])
         res = compute_intraday_rv("https://test", "token", "2026-11-19", "S50Z26", atm_iv=0.12)
         self.assertIsNone(res["rv_annualized"])

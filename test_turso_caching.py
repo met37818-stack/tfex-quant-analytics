@@ -3,11 +3,10 @@
 import io
 import json
 import os
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
-
-import pandas as pd
 
 import pre_market_radar as pmr
 from test_critical_fixes import _make_sql_mock
@@ -253,7 +252,7 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
         self.assertEqual(res["poc"], 925.0)
         # Upsert must persist both 2026-11-19 (recomputed) and 2026-11-20 (t_0)
         self.assertEqual(len(upserts), 1)
-        upserted_dates = {upserts[0][0], upserts[0][7]}
+        upserted_dates = {upserts[0][0], upserts[0][8]}
         self.assertEqual(upserted_dates, {"2026-11-19", "2026-11-20"})
 
     def test_cache_invalidation_on_inplace_last_or_volume_update(self):
@@ -327,7 +326,7 @@ class TestDailyVolumeProfileCache(unittest.TestCase):
         self.assertEqual(res["poc"], 928.0)
         # Upsert must persist updated fingerprint for 2026-11-19 and t_0 fingerprint for 2026-11-20
         self.assertEqual(len(upserts), 1)
-        upserted_fps = {upserts[0][i]: upserts[0][i + 4] for i in range(0, len(upserts[0]), 7)}
+        upserted_fps = {upserts[0][i]: upserts[0][i + 5] for i in range(0, len(upserts[0]), 8)}
         self.assertEqual(upserted_fps, {"2026-11-19": fp19_new, "2026-11-20": fp20})
 
     def test_qta09_partial_post_roll_cache_anchors_counts_start_to_latest_cached(self):
@@ -531,7 +530,7 @@ class TestInRunCachingAndGuard(unittest.TestCase):
                 "records_count": 6, "skew_25d": 1.0, "p_iv_pct": 15.0, "c_iv_pct": 14.0, "skew_desc": "",
                 "daily_breakeven_move": 7.5, "theta_gamma_ratio": 25.0, "dealer_vanna": 10.0, "dealer_charm": 5.0,
             }),
-            patch.object(pmr, "build_interactive_dashboard", return_value="/tmp/nonexistent_test_dash.html"),
+            patch.object(pmr, "build_interactive_dashboard", return_value=os.path.join(tempfile.gettempdir(), "nonexistent_test_dash.html")),
             redirect_stdout(io.StringIO()),
         ):
             pmr.run_premarket_radar(force=False, no_telegram=True, test_mode=False)
@@ -582,7 +581,7 @@ class TestInRunCachingAndGuard(unittest.TestCase):
                 "records_count": 6, "skew_25d": 1.0, "p_iv_pct": 15.0, "c_iv_pct": 14.0, "skew_desc": "",
                 "daily_breakeven_move": 7.5, "theta_gamma_ratio": 25.0, "dealer_vanna": 10.0, "dealer_charm": 5.0,
             }),
-            patch.object(pmr, "build_interactive_dashboard", return_value="/tmp/nonexistent_test_dash.html"),
+            patch.object(pmr, "build_interactive_dashboard", return_value=os.path.join(tempfile.gettempdir(), "nonexistent_test_dash.html")),
             redirect_stdout(io.StringIO()),
         ):
             pmr.run_premarket_radar(force=True, no_telegram=True, test_mode=False)

@@ -10,7 +10,6 @@ W5  theta must match a finite-difference of black76_price
 W8  SET holidays cover 2026-10-16 and warn outside the table
 """
 import io
-import math
 import os
 import unittest
 import warnings

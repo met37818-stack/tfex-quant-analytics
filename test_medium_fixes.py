@@ -102,7 +102,7 @@ class TestMediumFixes(unittest.TestCase):
             pmr.compute_intraday_rv("http://x", "t", "2026-11-20", "S50Z26", 0.15)
         self.assertEqual(len(seen_prev_sql), 1)
         self.assertIn("captured_at_bkk >= ?", seen_prev_sql[0][0])
-        self.assertEqual(seen_prev_sql[0][1][1], "2026-11-13 00:00:00")
+        self.assertEqual(seen_prev_sql[0][1][1], "2026-11-06 00:00:00")
 
         # Missing eod_investor_types for t_0 must fail loudly
         base_sql = _make_sql_mock()
