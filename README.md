@@ -40,12 +40,12 @@
 
 ### 3. 📊 โครงสร้าง Intraday & ความผันผวน (Warm-up: X/20 วัน)
 * **Realized vs Implied Volatility:**
-  * คำนวณ Log Return รายนาทีจากแท่งเทียน Intraday เพื่อหาค่า **Annualized Realized Volatility (RV)**:
-    $$\text{RV}_{\text{annualized}} = \sqrt{252 \times \sum_{t=1}^M r_t^2}$$
-  * บันทึกลงตาราง `daily_realized_vol` ใน Turso เพื่อสะสมชุดข้อมูลสำหรับโมเดล HAR-RV
-  * เปรียบเทียบ **RV vs ATM IV** เพื่อระบุสภาวะตลาด (IV Premium สูง = เหมาะเทรดในกรอบ / RV ทะลุ IV = ระวัง Breakout)
+  * คำนวณ Log Return ราย 5 นาที (resample จาก 1-min เพื่อลด microstructure noise) พร้อมรวม Overnight Gap $\ln(O_t / C_{t-1})^2$ เพื่อหาค่า **Annualized Realized Volatility (RV)**:
+    $$\text{RV}_{\text{annualized}} = \sqrt{252 \times \left(r_{\text{overnight}}^2 + \sum_{t=1}^M r_{5m,t}^2\right)}$$
+  * บันทึกลงตาราง `daily_realized_vol` ใน Turso (เฉพาะวันเต็ม ≥310 บาร์) เพื่อสะสมชุดข้อมูลสำหรับโมเดล HAR-RV
+  * เปรียบเทียบ **RV vs ATM IV** เพื่อระบุสภาวะตลาด (IV Premium สูง ≥ +3.0 vol pts = เหมาะเทรดในกรอบ / RV ทะลุ IV = ระวัง Breakout)
 * **Intraday Volume Profile (Rolling 20 วันทำการ):**
-  * คำนวณหา **POC (Point of Control)**, **VAH (Value Area High)** และ **VAL (Value Area Low)** ครอบคลุม 70% ของปริมาณการซื้อขายสะสม
+  * คำนวณหา **POC (Point of Control)**, **VAH (Value Area High)** และ **VAL (Value Area Low)** ครอบคลุม 70% ของปริมาณการซื้อขายสะสม (แคชรายวันใน `daily_futures_volume_profile`)
   * จับคู่ Confluence Zones กับแนวรับ-ต้าน Options (Call/Put Wall, Max Pain) ในระยะ $\pm 3$ จุด เพื่อระบุแนวปะทะคอนกรีต
 * **พฤติกรรมราคา & Basis ท้ายตลาด (16:30 – 16:55 น.):**
   * ตรวจจับการเปลี่ยนแปลงของราคา Futures และค่า Basis ($\text{Futures} - \text{Spot}$) ในช่วง 25 นาทีสุดท้าย เพื่อประเมินแรงไล่ราคาหรือแรงทิ้งสัญญาก่อนตลาดปิด
@@ -68,22 +68,21 @@
 
 ### 5. ⚔️ กลยุทธ์และแผนการเล่นวันนี้ (Daily Action Plan)
 * **สภาวะตลาด (Dealer Gamma & Institutional Cost Line):**
-  * **Gamma Flip & Net GEX Regime:** ระบุสภาวะตลาดระหว่าง Positive Gamma (ลดความผันผวน / Mean Reversion) และ Negative Gamma (เร่งความผันผวน / Trend Expansion)
+  * **Gamma Flip & Net GEX Regime:** ระบุสภาวะตลาดระหว่าง Positive Gamma (ลดความผันผวน / Mean Reversion) และ Negative Gamma (เร่งความผันผวน / Trend Expansion) โดยอิงจากเครื่องหมาย `total_net_gex` ณ ราคาปัจจุบัน
   * **Institutional Defense Line:** วิเคราะห์ความสัมพันธ์ของราคาปัจจุบันกับต้นทุนเฉลี่ยสะสมฝรั่ง เพื่อใช้เป็นแนวรับ/แนวต้านจิตวิทยา
-* **แผนปฏิบัติการหน้างาน:**
-  * กลยุทธ์หลักประจำวัน
-  * แผนฝั่ง Long (จุดตั้งรับ, เงื่อนไขยืนยัน, เป้าทำกำไร)
-  * แผนฝั่ง Short (จุดดัก Short, เงื่อนไขยืนยัน, เป้าทำกำไร)
-  * จุดตัดขาดทุน (Stop Loss) อัตโนมัติ ผสานแนวรับ-ต้าน Tactical และ Institutional Defense Level
+* **แผนปฏิบัติการหน้างาน (Compact Telegram Briefing):**
+  * แสดงแผนฝั่ง Long/Short พร้อมจุดเข้า, จุดตัดขาดทุน, เป้าหมาย และ Net R:R หลังหักค่าธรรมเนียม/slippage พร้อมลิงก์ไปยัง GitHub Pages Dashboard
 
 ---
 
-## 📊 รายงานอินเทอร์แอคทีฟ (Plotly Dashboard)
+## 📊 รายงานอินเทอร์แอคทีฟ (Plotly Dashboard บน GitHub Pages)
 
-ระบบจะแนบไฟล์รายงาน `.html` (3 Subplots) ส่งคู่กันใน Telegram:
-1. **Net Gamma Exposure (GEX) Profile by Strike:** แสดงแท่ง GEX ราย Strike พร้อมเส้นปะระดับราคาปัจจุบัน, Gamma Flip, Call Wall, Put Wall และ Upper/Lower 1-SD
-2. **Implied Volatility Smile & Skew Curve:** กราฟความผันผวน Call/Put ของ Front Quarter เทียบกับ Next Quarter
-3. **Open Interest Distribution & Max Pain:** แท่งเปรียบเทียบ Call OI vs Put OI และเส้น Max Pain
+ระบบจะสร้างไฟล์รายงาน `.html` แบบ Standalone (5 Independent Charts + Key Takeaways) และ Deploy ขึ้น GitHub Pages (`DASHBOARD_URL` override ได้):
+1. **Foreign Futures Flow & Running Cost Basis vs S50 Price:** กระแสเงินต่างชาติรายวันเทียบต้นทุนสะสมและราคา S50
+2. **Volatility Regime (ATM IV vs Valid Daily Realized Volatility):** เทียบ ATM IV กับ Daily RV (≥310 บาร์) ย้อนหลัง
+3. **Net Gamma Exposure (GEX) Profile by Strike:** แสดงแท่ง GEX ราย Strike พร้อมเส้นอ้างอิง Spot, Gamma Flip, Call/Put Wall และ Upper/Lower 1-SD
+4. **Implied Volatility Smile & Skew Curve:** กราฟความผันผวน Call/Put ของ Front Quarter เทียบกับ Next Quarter
+5. **Open Interest Distribution & Max Pain:** แท่งเปรียบเทียบ Call OI vs Put OI (รวม Strike ที่ไม่มี IV) และเส้น Max Pain
 
 ---
 
@@ -108,14 +107,14 @@
 2. **รันชุดทดสอบ (unit tests):**
    ```bash
    pip install -r requirements-dev.txt  # requirements.txt + pytest
-   python -m pytest -q                  # คาดหวัง 22 passed
+   python -m pytest -q
    ```
 
 3. **ทดสอบรันด้วยชุดข้อมูลจำลอง (Mock Test Mode):**
    ```bash
-   python pre_market_radar.py --test
+   python pre_market_radar.py --test --no-telegram
    ```
-   *(โหมดนี้จะคำนวณและแสดงผลตัวอย่างรายงานแผนเทรดภาษาไทยบนหน้าจอ และหากมีการตั้งค่า TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID จะส่งเข้า Telegram ให้ทันที — ตั้งแต่รอบ review 2026-11-22 โหมด `--test` ทำหน้าที่เป็น **smoke test**: ถ้าผลลัพธ์ขาดส่วนสำคัญหรือไม่ได้เขียน dashboard จะ `exit 1`)*
+   *(โหมดนี้จะคำนวณและแสดงผลตัวอย่างรายงานแผนเทรดภาษาไทยบนหน้าจอ และใช้เป็น smoke test ใน CI: ถ้าผลลัพธ์ขาดส่วนสำคัญหรือไม่ได้เขียน dashboard จะ `exit 1`)*
 
 4. **รันจริงเชื่อมต่อฐานข้อมูล Turso:**
    ```bash
@@ -126,7 +125,7 @@
 
 ## 🧩 โค้ดที่ใช้ร่วมกับ repo อื่น (tfex-common)
 
-ปฏิทิน SET / expiry, THOR unit handling, Turso client และ Telegram dispatch ไม่ได้อยู่ในไฟล์นี้แล้ว — import จาก [`tfex-common`](https://github.com/met37818-stack/tfex-common) (ปักหมุด tag ใน `requirements.txt`) เพื่อให้ทั้ง 4 repo ใช้โค้ดชุดเดียวกัน
+ปฏิทิน SET / expiry, THOR unit handling, Turso client และ Telegram dispatch ไม่ได้อยู่ในไฟล์นี้แล้ว — import จาก [`tfex-common`](https://github.com/met37818-stack/tfex-common) (ปักหมุด commit SHA ใน `requirements.txt`) เพื่อให้ทั้ง 4 repo ใช้โค้ดชุดเดียวกัน
 
 ## ⚠️ ข้อกำหนดด้านข้อมูล (Fail-Loud Rules)
 

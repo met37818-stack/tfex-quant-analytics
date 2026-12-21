@@ -77,6 +77,7 @@ class TestDashboardLayout(unittest.TestCase):
                 lower_1sd=914.0,
                 foreign_footprint=self.foreign_footprint,
                 vol_time_series=self.vol_time_series,
+                write_public_index=False,
             )
 
         with open(html_path, "r", encoding="utf-8") as f:
@@ -113,6 +114,7 @@ class TestDashboardLayout(unittest.TestCase):
             foreign_regime="Neutral",
             foreign_footprint=None,
             vol_time_series=None,
+            write_public_index=False,
         )
         with open(html_path, "r", encoding="utf-8") as f:
             html = f.read()

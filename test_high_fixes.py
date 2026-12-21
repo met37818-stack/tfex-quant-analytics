@@ -1,6 +1,7 @@
 """Unit tests for Phase 2 (High #3, #4, #5, #6) fixes in pre_market_radar.py."""
 
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -58,7 +59,7 @@ class TestHighFixes(unittest.TestCase):
                 "records_count": 6, "skew_25d": 1.0, "p_iv_pct": 15.0, "c_iv_pct": 14.0, "skew_desc": "",
                 "daily_breakeven_move": 7.5, "theta_gamma_ratio": 25.0, "dealer_vanna": 10.0, "dealer_charm": 5.0,
             }),
-            patch.object(pmr, "build_interactive_dashboard", return_value="/tmp/nonexistent_test_dash.html"),
+            patch.object(pmr, "build_interactive_dashboard", return_value=os.path.join(tempfile.gettempdir(), "nonexistent_test_dash.html")),
         ):
             with self.assertRaises(SystemExit) as ctx:
                 pmr.run_premarket_radar(force=True, no_telegram=False, test_mode=False)
@@ -113,7 +114,7 @@ class TestHighFixes(unittest.TestCase):
                 "records_count": 6, "skew_25d": 1.0, "p_iv_pct": 15.0, "c_iv_pct": 14.0, "skew_desc": "",
                 "daily_breakeven_move": 7.5, "theta_gamma_ratio": 25.0, "dealer_vanna": 10.0, "dealer_charm": 5.0,
             }),
-            patch.object(pmr, "build_interactive_dashboard", return_value="/tmp/nonexistent_test_dash.html"),
+            patch.object(pmr, "build_interactive_dashboard", return_value=os.path.join(tempfile.gettempdir(), "nonexistent_test_dash.html")),
         ):
             pmr.run_premarket_radar(force=True, no_telegram=False, test_mode=False)
 
@@ -222,15 +223,15 @@ class TestHighFixes(unittest.TestCase):
             {"strike": 920.0, "option_type": "C", "iv": 0.15},
             {"strike": 920.0, "option_type": "P", "iv": 0.15},
         ])
-        real_open = open
+        real_replace = os.replace
 
-        def fail_public_open(file, *args, **kwargs):
-            if str(file).endswith(os.path.join("public", "index.html")):
+        def fail_public_replace(src, dst, *args, **kwargs):
+            if str(dst).endswith(os.path.join("public", "index.html")):
                 raise PermissionError("read-only public dir")
-            return real_open(file, *args, **kwargs)
+            return real_replace(src, dst, *args, **kwargs)
 
         try:
-            with patch("builtins.open", side_effect=fail_public_open):
+            with patch("os.replace", side_effect=fail_public_replace):
                 with self.assertRaises(PermissionError):
                     pmr.build_interactive_dashboard(
                         trade_date="2099-01-01", futures_ref=920.0, front_series="S50Z26", next_series="S50H27",

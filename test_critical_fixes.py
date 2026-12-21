@@ -2,6 +2,7 @@
 
 import io
 import os
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -113,7 +114,7 @@ class TestCriticalFixes(unittest.TestCase):
                 "dealer_vanna": 10.0,
                 "dealer_charm": 5.0,
             }),
-            patch.object(pmr, "build_interactive_dashboard", return_value="/tmp/nonexistent_test_dash.html"),
+            patch.object(pmr, "build_interactive_dashboard", return_value=os.path.join(tempfile.gettempdir(), "nonexistent_test_dash.html")),
         ]
         if footprint_override is not None:
             patches.append(patch.object(pmr, "analyze_options_footprint", return_value=footprint_override))
