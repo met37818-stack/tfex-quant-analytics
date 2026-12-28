@@ -2689,6 +2689,64 @@ def _render_takeaways_box(chart_num: int, bullets: List[str], accent_color: str 
         </div>"""
 
 
+def _merge_colliding_vlines(vlines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Merge vertical lines that share the same rounded strike (0.1 pt) so overlapping
+    walls / Max Pain render as a single line and concise combined label.
+    """
+    grouped: Dict[float, List[Dict[str, Any]]] = {}
+    for v in vlines:
+        raw_x = v.get("x")
+        if raw_x is None or not math.isfinite(float(raw_x)):
+            continue
+        key = round(float(raw_x), 1)
+        grouped.setdefault(key, []).append(v)
+
+    merged: List[Dict[str, Any]] = []
+    for key in sorted(grouped.keys()):
+        items = grouped[key]
+        if len(items) == 1:
+            merged.append(items[0])
+            continue
+
+        texts = [str(it.get("text", "")).strip() for it in items if str(it.get("text", "")).strip()]
+        has_call = any(t.startswith("Call Wall:") for t in texts)
+        has_put = any(t.startswith("Put Wall:") for t in texts)
+        has_mp = any(t.startswith("Max Pain:") for t in texts)
+        strike_str = f"{key:.0f}" if abs(key - round(key)) < 0.05 else f"{key:.1f}"
+
+        remaining = [
+            t for t in texts
+            if not (t.startswith("Call Wall:") or t.startswith("Put Wall:") or t.startswith("Max Pain:"))
+        ]
+        if has_call and has_put and has_mp:
+            label_parts = [f"C/P/MP: {strike_str}"] + remaining
+        elif has_call and has_put:
+            label_parts = [f"C/P Wall: {strike_str}"] + remaining
+        elif has_call and has_mp:
+            label_parts = [f"Call/MP: {strike_str}"] + remaining
+        elif has_put and has_mp:
+            label_parts = [f"Put/MP: {strike_str}"] + remaining
+        else:
+            seen = []
+            for t in texts:
+                if t not in seen:
+                    seen.append(t)
+            label_parts = seen
+
+        base = dict(items[0])
+        base["x"] = float(items[0]["x"])
+        base["text"] = " · ".join(label_parts)
+        base["width"] = max(float(it.get("width", 1.5)) for it in items)
+        base["font_size"] = max(float(it.get("font_size", 10.0)) for it in items)
+        if has_mp:
+            base["color"] = "#FFD600"
+        elif has_call and has_put:
+            base["color"] = "#B388FF"
+        merged.append(base)
+    return merged
+
+
 def _add_non_overlapping_vlines(
     fig: go.Figure,
     vlines: List[Dict[str, Any]],
@@ -2699,6 +2757,7 @@ def _add_non_overlapping_vlines(
     Draw vertical reference lines and place their text annotations in staggered
     top/bottom paper-coordinate lanes with semi-transparent pill backgrounds so
     adjacent labels never overlap each other, the dashed lines, or chart bars.
+    Lines sharing the same rounded strike are merged into one line + combined label.
 
     Returns (max_top_tiers_used, max_bottom_tiers_used) so the caller can size
     margins and legend_y cleanly.
@@ -2706,8 +2765,12 @@ def _add_non_overlapping_vlines(
     if not vlines:
         return (0, 0)
 
-    all_x = [float(x) for x in x_values if x is not None and not math.isnan(float(x))]
-    all_x.extend(float(v["x"]) for v in vlines if v.get("x") is not None and not math.isnan(float(v["x"])))
+    merged_vlines = _merge_colliding_vlines(vlines)
+    if not merged_vlines:
+        return (0, 0)
+
+    all_x = [float(x) for x in x_values if x is not None and math.isfinite(float(x))]
+    all_x.extend(float(v["x"]) for v in merged_vlines if v.get("x") is not None and math.isfinite(float(v["x"])))
     x_min = min(all_x) if all_x else 0.0
     x_max = max(all_x) if all_x else 1.0
     span = (x_max - x_min) if (x_max > x_min) else 1.0
@@ -2725,7 +2788,7 @@ def _add_non_overlapping_vlines(
         (side, idx): [] for side, idx, _, _ in tier_specs
     }
 
-    sorted_vlines = sorted(vlines, key=lambda v: float(v["x"]))
+    sorted_vlines = sorted(merged_vlines, key=lambda v: float(v["x"]))
     max_top_tier = 0
     max_bottom_tier = 0
 
@@ -2815,6 +2878,14 @@ def build_interactive_dashboard(
     foreign_footprint: dict = None,
     vol_time_series: list = None,
     write_public_index: bool = True,
+    volume_profile: dict = None,
+    late_session: dict = None,
+    next_series_info: dict = None,
+    next_series_metrics: dict = None,
+    next_ref: float = None,
+    front_dte: int = None,
+    front_expiry: str = None,
+    generated_at_bkk: str = None,
 ) -> str:
     """
     Generates a standalone, responsive, mobile-friendly HTML report with 5 independent
@@ -3041,70 +3112,112 @@ def build_interactive_dashboard(
         ]
 
     # ====================================================
-    # Chart 3: Net GEX Profile by Strike
+    # Chart 3: Net GEX Profile by Strike (front + optional next)
     # ====================================================
-    fig3 = go.Figure()
-    bar_colors = ["#00E676" if x >= 0 else "#FF1744" for x in res_df["net_gex_mb"]] if not res_df.empty else []
-    fig3.add_trace(
-        go.Bar(
-            x=res_df["strike"] if not res_df.empty else [],
-            y=res_df["net_gex_mb"] if not res_df.empty else [],
-            marker_color=bar_colors,
-            name="Net GEX (MB/pt)",
-            hovertemplate="<b>Strike %{x}</b><br>Net GEX: %{y:.2f} MB/pt<extra></extra>"
+    def _build_chart3_gex(
+        series_name: str,
+        ref_px: float,
+        gex_df: pd.DataFrame,
+        flip_val: Optional[float],
+        c_wall: Optional[float],
+        p_wall: Optional[float],
+        mp_val: Optional[float],
+        u1sd: Optional[float],
+        l1sd: Optional[float],
+    ) -> Tuple[go.Figure, List[str], List[float]]:
+        fig = go.Figure()
+        colors = ["#00E676" if x >= 0 else "#FF1744" for x in gex_df["net_gex_mb"]] if not gex_df.empty else []
+        fig.add_trace(
+            go.Bar(
+                x=gex_df["strike"] if not gex_df.empty else [],
+                y=gex_df["net_gex_mb"] if not gex_df.empty else [],
+                marker_color=colors,
+                name="Net GEX (MB/pt)",
+                hovertemplate="<b>Strike %{x}</b><br>Net GEX: %{y:.2f} MB/pt<extra></extra>"
+            )
         )
-    )
-    c3_vlines = [
-        {"x": futures_ref, "width": 2.0, "dash": "dash", "color": "#00E5FF", "text": f"F: {futures_ref:.1f}", "font_size": 10.5, "prefer": "top"},
-        {"x": call_wall, "width": 1.5, "dash": "dashdot", "color": "#69F0AE", "text": f"Call Wall: {call_wall:.0f}", "font_size": 10.0, "prefer": "top"},
-        {"x": put_wall, "width": 1.5, "dash": "dashdot", "color": "#FF5252", "text": f"Put Wall: {put_wall:.0f}", "font_size": 10.0, "prefer": "bottom"},
-    ]
-    if upper_1sd is not None:
-        c3_vlines.append({"x": upper_1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Upper 1-SD: {upper_1sd:.1f}", "font_size": 9.5, "prefer": "bottom"})
-    if lower_1sd is not None:
-        c3_vlines.append({"x": lower_1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Lower 1-SD: {lower_1sd:.1f}", "font_size": 9.5, "prefer": "top"})
-    if gamma_flip_cum is not None and math.isfinite(float(gamma_flip_cum)):
-        c3_vlines.append({"x": gamma_flip_cum, "width": 2.5, "dash": "dot", "color": "#FFD600", "text": f"Flip: {gamma_flip_cum:.1f}", "font_size": 10.5, "prefer": "bottom"})
+        vlines = [
+            {"x": ref_px, "width": 2.0, "dash": "dash", "color": "#00E5FF", "text": f"F: {ref_px:.1f}", "font_size": 10.5, "prefer": "top"},
+        ]
+        if c_wall is not None:
+            vlines.append({"x": c_wall, "width": 1.5, "dash": "dashdot", "color": "#69F0AE", "text": f"Call Wall: {c_wall:.0f}", "font_size": 10.0, "prefer": "top"})
+        if p_wall is not None:
+            vlines.append({"x": p_wall, "width": 1.5, "dash": "dashdot", "color": "#FF5252", "text": f"Put Wall: {p_wall:.0f}", "font_size": 10.0, "prefer": "bottom"})
+        if u1sd is not None:
+            vlines.append({"x": u1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Upper 1-SD: {u1sd:.1f}", "font_size": 9.5, "prefer": "bottom"})
+        if l1sd is not None:
+            vlines.append({"x": l1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Lower 1-SD: {l1sd:.1f}", "font_size": 9.5, "prefer": "top"})
+        if flip_val is not None and math.isfinite(float(flip_val)):
+            vlines.append({"x": flip_val, "width": 2.5, "dash": "dot", "color": "#FFD600", "text": f"Flip: {flip_val:.1f}", "font_size": 10.5, "prefer": "bottom"})
 
-    c3_strikes = [float(s) for s in res_df["strike"].tolist()] if not res_df.empty else []
-    top_tiers_3, bot_tiers_3 = _add_non_overlapping_vlines(fig3, c3_vlines, c3_strikes)
-    c3_margin_t = 68 + top_tiers_3 * 28
-    c3_margin_b = 48 + bot_tiers_3 * 28
-    c3_legend_y = 1.05 + top_tiers_3 * 0.11
-    fig3.update_layout(**_base_layout(
-        height=320 + c3_margin_t + c3_margin_b,
-        margin=dict(l=64, r=42, t=c3_margin_t, b=c3_margin_b),
-        legend_y=c3_legend_y,
-    ))
-    fig3.update_xaxes(gridcolor="#26354A", fixedrange=True)
-    fig3.update_yaxes(title_text="Net GEX (MB/pt)", gridcolor="#26354A", fixedrange=True)
+        strikes_list = [float(s) for s in gex_df["strike"].tolist()] if not gex_df.empty else []
+        top_t, bot_t = _add_non_overlapping_vlines(fig, vlines, strikes_list)
+        m_t = 68 + top_t * 28
+        m_b = 48 + bot_t * 28
+        fig.update_layout(**_base_layout(
+            height=320 + m_t + m_b,
+            margin=dict(l=64, r=42, t=m_t, b=m_b),
+            legend_y=1.05 + top_t * 0.11,
+        ))
+        fig.update_xaxes(gridcolor="#26354A", fixedrange=True)
+        fig.update_yaxes(title_text="Net GEX (MB/pt)", gridcolor="#26354A", fixedrange=True)
 
-    # Takeaways for Chart 3
-    total_gex_mb = float(res_df["net_gex_mb"].sum()) if not res_df.empty else 0.0
-    c3_bullets = []
-    if gamma_flip_cum is not None and math.isfinite(float(gamma_flip_cum)):
-        flip_gap = futures_ref - gamma_flip_cum
-        if flip_gap >= 0:
-            regime_msg = f"<strong>Positive Gamma</strong> (S50 สูงกว่า Flip <code>+{flip_gap:.1f}</code> จุด) — ดีลเลอร์มัก Hedge สวนทาง ช่วยชะลอความผันผวน"
+        total_gex_mb = float(gex_df["net_gex_mb"].sum()) if not gex_df.empty else 0.0
+        bullets: List[str] = []
+        if flip_val is not None and math.isfinite(float(flip_val)):
+            flip_gap = ref_px - flip_val
+            if flip_gap >= 0:
+                regime_msg = f"<strong>Positive Gamma</strong> (S50 สูงกว่า Flip <code>+{flip_gap:.1f}</code> จุด) — ดีลเลอร์มัก Hedge สวนทาง ช่วยชะลอความผันผวน"
+            else:
+                regime_msg = f"<strong>Negative Gamma</strong> (S50 ต่ำกว่า Flip <code>{flip_gap:.1f}</code> จุด) — ดีลเลอร์มัก Hedge ตามทิศ เพิ่มความผันผวน"
+            bullets.append(f"<strong>โซน Gamma (Flip {flip_val:.1f}):</strong> {regime_msg}")
         else:
-            regime_msg = f"<strong>Negative Gamma</strong> (S50 ต่ำกว่า Flip <code>{flip_gap:.1f}</code> จุด) — ดีลเลอร์มัก Hedge ตามทิศ เพิ่มความผันผวน"
-        c3_bullets.append(f"<strong>โซน Gamma (Flip {gamma_flip_cum:.1f}):</strong> {regime_msg}")
-    else:
-        c3_bullets.append("<strong>โซน Gamma:</strong> ไม่พบจุดตัด Gamma Flip ที่ชัดเจนจากข้อมูล Strike ปัจจุบัน")
+            bullets.append("<strong>โซน Gamma:</strong> ไม่พบจุดตัด Gamma Flip ที่ชัดเจนจากข้อมูล Strike ปัจจุบัน")
 
-    walls_txt = f"Put Wall <code>{put_wall:.0f}</code> (แนวรับโครงสร้าง) | Call Wall <code>{call_wall:.0f}</code> (แนวต้านโครงสร้าง)"
-    if upper_1sd is not None and lower_1sd is not None:
-        walls_txt += f" | กรอบ 1-SD <code>{lower_1sd:.1f} – {upper_1sd:.1f}</code>"
-    c3_bullets.append(f"<strong>แนวสำคัญ:</strong> {walls_txt}")
+        opt_txt = _format_opt_wall_summary(c_wall, p_wall, mp_val)
+        walls_txt = f"Opt <code>{_esc_html(opt_txt)}</code>"
+        if u1sd is not None and l1sd is not None:
+            walls_txt += f" | กรอบ 1-SD <code>{l1sd:.1f} – {u1sd:.1f}</code>"
+        bullets.append(f"<strong>แนวสำคัญ ({_esc_html(series_name)}):</strong> {walls_txt}")
 
-    if not res_df.empty:
-        pos_row = res_df.loc[res_df["net_gex_mb"].idxmax()]
-        neg_row = res_df.loc[res_df["net_gex_mb"].idxmin()]
-        c3_bullets.append(
-            f"<strong>Net GEX รวม:</strong> <code>{total_gex_mb:+.2f} MB/pt</code> "
-            f"(บวกสูงสุดที่ Strike <code>{float(pos_row['strike']):.0f}</code>: <code>{float(pos_row['net_gex_mb']):+.2f}</code> | "
-            f"ลบสูงสุดที่ Strike <code>{float(neg_row['strike']):.0f}</code>: <code>{float(neg_row['net_gex_mb']):+.2f}</code>)"
+        if not gex_df.empty:
+            pos_row = gex_df.loc[gex_df["net_gex_mb"].idxmax()]
+            neg_row = gex_df.loc[gex_df["net_gex_mb"].idxmin()]
+            bullets.append(
+                f"<strong>Net GEX รวม:</strong> <code>{total_gex_mb:+.2f} MB/pt</code> "
+                f"(บวกสูงสุดที่ Strike <code>{float(pos_row['strike']):.0f}</code>: <code>{float(pos_row['net_gex_mb']):+.2f}</code> | "
+                f"ลบสูงสุดที่ Strike <code>{float(neg_row['strike']):.0f}</code>: <code>{float(neg_row['net_gex_mb']):+.2f}</code>)"
+            )
+        return fig, bullets, strikes_list
+
+    fig3, c3_bullets, c3_strikes = _build_chart3_gex(
+        front_series, futures_ref, res_df, gamma_flip_cum, call_wall, put_wall, max_pain, upper_1sd, lower_1sd
+    )
+
+    has_next_panel = (
+        next_series != front_series
+        and next_series_metrics is not None
+        and next_series_metrics.get("res_df") is not None
+        and not next_series_metrics["res_df"].empty
+    )
+    if has_next_panel:
+        n_res_df = next_series_metrics["res_df"]
+        n_px = float(next_ref) if next_ref is not None else float(
+            next_series_info.get("settlement") if (next_series_info and next_series_info.get("settlement") is not None) else futures_ref
         )
+        fig3_next, c3_bullets_next, c3_strikes_next = _build_chart3_gex(
+            next_series,
+            n_px,
+            n_res_df,
+            next_series_metrics.get("gamma_flip_val"),
+            next_series_metrics.get("call_wall"),
+            next_series_metrics.get("put_wall"),
+            next_series_metrics.get("max_pain"),
+            next_series_metrics.get("upper_1sd"),
+            next_series_metrics.get("lower_1sd"),
+        )
+    else:
+        fig3_next, c3_bullets_next, c3_strikes_next = None, [], []
 
     # ====================================================
     # Chart 4: IV Smile & Skew Curve
@@ -3214,65 +3327,99 @@ def build_interactive_dashboard(
         )
 
     # ====================================================
-    # Chart 5: Open Interest Distribution & Max Pain
+    # Chart 5: Open Interest Distribution & Max Pain (front + optional next)
     # ====================================================
-    fig5 = go.Figure()
-    fig5.add_trace(
-        go.Bar(
-            x=res_df["strike"] if not res_df.empty else [],
-            y=res_df["call_oi"] if not res_df.empty else [],
-            name="Call OI", marker_color="#29B6F6", opacity=0.85,
-            hovertemplate="<b>Strike %{x} Call OI</b>: %{y:,}<extra></extra>"
+    def _build_chart5_oi(
+        series_name: str,
+        ref_px: float,
+        gex_df: pd.DataFrame,
+        c_wall: Optional[float],
+        p_wall: Optional[float],
+        mp_val: Optional[float],
+        strikes_list: List[float],
+    ) -> Tuple[go.Figure, List[str]]:
+        fig = go.Figure()
+        fig.add_trace(
+            go.Bar(
+                x=gex_df["strike"] if not gex_df.empty else [],
+                y=gex_df["call_oi"] if not gex_df.empty else [],
+                name="Call OI", marker_color="#29B6F6", opacity=0.85,
+                hovertemplate="<b>Strike %{x} Call OI</b>: %{y:,}<extra></extra>"
+            )
         )
-    )
-    fig5.add_trace(
-        go.Bar(
-            x=res_df["strike"] if not res_df.empty else [],
-            y=res_df["put_oi"] if not res_df.empty else [],
-            name="Put OI", marker_color="#FF7043", opacity=0.85,
-            hovertemplate="<b>Strike %{x} Put OI</b>: %{y:,}<extra></extra>"
+        fig.add_trace(
+            go.Bar(
+                x=gex_df["strike"] if not gex_df.empty else [],
+                y=gex_df["put_oi"] if not gex_df.empty else [],
+                name="Put OI", marker_color="#FF7043", opacity=0.85,
+                hovertemplate="<b>Strike %{x} Put OI</b>: %{y:,}<extra></extra>"
+            )
         )
-    )
-    top_tiers_5, _ = _add_non_overlapping_vlines(
-        fig5,
-        [{"x": max_pain, "width": 2.0, "dash": "dash", "color": "#FFD600", "text": f"Max Pain: {max_pain:.0f}", "font_size": 10.5, "prefer": "top"}],
-        c3_strikes,
-    )
-    c5_margin_t = 68 + top_tiers_5 * 26
-    fig5.update_layout(**_base_layout(
-        height=320 + c5_margin_t + 54,
-        margin=dict(l=64, r=36, t=c5_margin_t, b=54),
-        legend_y=1.05 + top_tiers_5 * 0.10,
-    ))
-    fig5.update_layout(barmode="group")
-    fig5.update_xaxes(title_text="Strike Price", gridcolor="#26354A", fixedrange=True)
-    fig5.update_yaxes(title_text="Contracts (OI)", gridcolor="#26354A", fixedrange=True)
+        vlines = []
+        if c_wall is not None:
+            vlines.append({"x": c_wall, "width": 1.5, "dash": "dashdot", "color": "#69F0AE", "text": f"Call Wall: {c_wall:.0f}", "font_size": 10.0, "prefer": "top"})
+        if p_wall is not None:
+            vlines.append({"x": p_wall, "width": 1.5, "dash": "dashdot", "color": "#FF5252", "text": f"Put Wall: {p_wall:.0f}", "font_size": 10.0, "prefer": "bottom"})
+        if mp_val is not None:
+            vlines.append({"x": mp_val, "width": 2.0, "dash": "dash", "color": "#FFD600", "text": f"Max Pain: {mp_val:.0f}", "font_size": 10.5, "prefer": "top"})
 
-    # Takeaways for Chart 5
-    c5_bullets = []
-    if not res_df.empty:
-        tot_call_oi = int(res_df["call_oi"].sum())
-        tot_put_oi = int(res_df["put_oi"].sum())
-        pcr_txt = f"<code>{tot_put_oi / tot_call_oi:.2f}</code>" if tot_call_oi > 0 else "N/A"
-        top_call_row = res_df.loc[res_df["call_oi"].idxmax()]
-        top_put_row = res_df.loc[res_df["put_oi"].idxmax()]
-        mp_gap = futures_ref - max_pain
-        c5_bullets.append(
-            f"<strong>ภาพรวม OI ({_esc_html(front_series)}):</strong> Call OI รวม <code>{tot_call_oi:,}</code> | "
-            f"Put OI รวม <code>{tot_put_oi:,}</code> | Put/Call Ratio = {pcr_txt}"
+        top_t, bot_t = _add_non_overlapping_vlines(fig, vlines, strikes_list)
+        m_t = 68 + top_t * 26
+        m_b = 54 + bot_t * 26
+        fig.update_layout(**_base_layout(
+            height=320 + m_t + m_b,
+            margin=dict(l=64, r=36, t=m_t, b=m_b),
+            legend_y=1.05 + top_t * 0.10,
+        ))
+        fig.update_layout(barmode="group")
+        fig.update_xaxes(title_text="Strike Price", gridcolor="#26354A", fixedrange=True)
+        fig.update_yaxes(title_text="Contracts (OI)", gridcolor="#26354A", fixedrange=True)
+
+        bullets: List[str] = []
+        if not gex_df.empty:
+            tot_call_oi = int(gex_df["call_oi"].sum())
+            tot_put_oi = int(gex_df["put_oi"].sum())
+            pcr_txt = f"<code>{tot_put_oi / tot_call_oi:.2f}</code>" if tot_call_oi > 0 else "N/A"
+            top_call_row = gex_df.loc[gex_df["call_oi"].idxmax()]
+            top_put_row = gex_df.loc[gex_df["put_oi"].idxmax()]
+            bullets.append(
+                f"<strong>ภาพรวม OI ({_esc_html(series_name)}):</strong> Call OI รวม <code>{tot_call_oi:,}</code> | "
+                f"Put OI รวม <code>{tot_put_oi:,}</code> | Put/Call Ratio = {pcr_txt}"
+            )
+            bullets.append(
+                f"<strong>จุดกระจุกตัวสูงสุด:</strong> Call OI หนาสุดที่ Strike <code>{float(top_call_row['strike']):.0f}</code> "
+                f"(<code>{int(top_call_row['call_oi']):,}</code> สัญญา) | "
+                f"Put OI หนาสุดที่ Strike <code>{float(top_put_row['strike']):.0f}</code> "
+                f"(<code>{int(top_put_row['put_oi']):,}</code> สัญญา)"
+            )
+            if mp_val is not None:
+                mp_gap = ref_px - mp_val
+                bullets.append(
+                    f"<strong>Max Pain ({mp_val:.0f}):</strong> S50 ล่าสุดอยู่ที่ <code>{ref_px:.1f}</code> "
+                    f"(ห่างจาก Max Pain <code>{mp_gap:+.1f}</code> จุด)"
+                )
+        else:
+            mp_str = f"{mp_val:.0f}" if mp_val is not None else "n/a"
+            bullets.append(f"<strong>Max Pain:</strong> <code>{mp_str}</code> (ไม่มีข้อมูลกระจายตัว OI ราย Strike)")
+        return fig, bullets
+
+    fig5, c5_bullets = _build_chart5_oi(front_series, futures_ref, res_df, call_wall, put_wall, max_pain, c3_strikes)
+    if has_next_panel:
+        n_res_df = next_series_metrics["res_df"]
+        n_px = float(next_ref) if next_ref is not None else float(
+            next_series_info.get("settlement") if (next_series_info and next_series_info.get("settlement") is not None) else futures_ref
         )
-        c5_bullets.append(
-            f"<strong>จุดกระจุกตัวสูงสุด:</strong> Call OI หนาสุดที่ Strike <code>{float(top_call_row['strike']):.0f}</code> "
-            f"(<code>{int(top_call_row['call_oi']):,}</code> สัญญา) | "
-            f"Put OI หนาสุดที่ Strike <code>{float(top_put_row['strike']):.0f}</code> "
-            f"(<code>{int(top_put_row['put_oi']):,}</code> สัญญา)"
-        )
-        c5_bullets.append(
-            f"<strong>Max Pain ({max_pain:.0f}):</strong> S50 ล่าสุดอยู่ที่ <code>{futures_ref:.1f}</code> "
-            f"(ห่างจาก Max Pain <code>{mp_gap:+.1f}</code> จุด)"
+        fig5_next, c5_bullets_next = _build_chart5_oi(
+            next_series,
+            n_px,
+            n_res_df,
+            next_series_metrics.get("call_wall"),
+            next_series_metrics.get("put_wall"),
+            next_series_metrics.get("max_pain"),
+            c3_strikes_next,
         )
     else:
-        c5_bullets.append(f"<strong>Max Pain:</strong> <code>{max_pain:.0f}</code> (ไม่มีข้อมูลกระจายตัว OI ราย Strike)")
+        fig5_next, c5_bullets_next = None, []
 
     # ====================================================
     # Assemble Standalone Responsive HTML Document
@@ -3289,16 +3436,53 @@ def build_interactive_dashboard(
     chart4_html = fig4.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
     chart5_html = fig5.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
 
-    charts_spec = [
-        (1, f"1. Foreign Futures Flow &amp; Running Cost Basis vs S50 Price ({_esc_html(front_series)})", chart1_html, c1_bullets, "#00E5FF"),
-        (2, "2. Volatility Regime (ATM IV vs Valid Daily Realized Volatility)", chart2_html, c2_bullets, "#BA68C8"),
-        (3, f"3. Net Gamma Exposure (GEX) Profile by Strike — {_esc_html(front_series)} (200 THB/pt)", chart3_html, c3_bullets, "#00E676"),
-        (4, f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})", chart4_html, c4_bullets, "#FF4081"),
-        (5, f"5. Open Interest Distribution (Call vs Put) &amp; Max Pain ({max_pain:.0f})", chart5_html, c5_bullets, "#FFD600"),
-    ]
+    c3_title_front = f"3. Net Gamma Exposure (GEX) Profile by Strike — {_esc_html(front_series)} (200 THB/pt)"
+    c5_title_front = f"5. Open Interest Distribution (Call vs Put) &amp; Max Pain ({max_pain:.0f}) — {_esc_html(front_series)}"
+    if has_next_panel:
+        chart3_next_html = fig3_next.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
+        chart5_next_html = fig5_next.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
+        n_mp_val = next_series_metrics.get("max_pain")
+        n_mp_str = f"{n_mp_val:.0f}" if n_mp_val is not None else "n/a"
+        c3_title_next = f"3. Net Gamma Exposure (GEX) Profile by Strike — {_esc_html(next_series)} (200 THB/pt)"
+        c5_title_next = f"5. Open Interest Distribution (Call vs Put) &amp; Max Pain ({n_mp_str}) — {_esc_html(next_series)}"
+        c3_body = (
+            f'<div data-series-panel="front"><div class="chart-plot-wrap">{chart3_html}</div>'
+            f'{_render_takeaways_box(3, c3_bullets, accent_color="#00E676")}</div>'
+            f'<div data-series-panel="next" class="series-hidden"><div class="chart-plot-wrap">{chart3_next_html}</div>'
+            f'{_render_takeaways_box(3, c3_bullets_next, accent_color="#00E676")}</div>'
+        )
+        c5_body = (
+            f'<div data-series-panel="front"><div class="chart-plot-wrap">{chart5_html}</div>'
+            f'{_render_takeaways_box(5, c5_bullets, accent_color="#FFD600")}</div>'
+            f'<div data-series-panel="next" class="series-hidden"><div class="chart-plot-wrap">{chart5_next_html}</div>'
+            f'{_render_takeaways_box(5, c5_bullets_next, accent_color="#FFD600")}</div>'
+        )
+        card3_html = f"""
+        <section class="chart-card" id="chart-card-3">
+            <h2 class="chart-title" id="chart-title-3" data-front="{_esc_html(c3_title_front)}" data-next="{_esc_html(c3_title_next)}">{c3_title_front}</h2>
+            {c3_body}
+        </section>"""
+        card5_html = f"""
+        <section class="chart-card" id="chart-card-5">
+            <h2 class="chart-title" id="chart-title-5" data-front="{_esc_html(c5_title_front)}" data-next="{_esc_html(c5_title_next)}">{c5_title_front}</h2>
+            {c5_body}
+        </section>"""
+    else:
+        card3_html = f"""
+        <section class="chart-card" id="chart-card-3">
+            <h2 class="chart-title">{c3_title_front}</h2>
+            <div class="chart-plot-wrap">{chart3_html}</div>
+            {_render_takeaways_box(3, c3_bullets, accent_color="#00E676")}
+        </section>"""
+        card5_html = f"""
+        <section class="chart-card" id="chart-card-5">
+            <h2 class="chart-title">{c5_title_front}</h2>
+            <div class="chart-plot-wrap">{chart5_html}</div>
+            {_render_takeaways_box(5, c5_bullets, accent_color="#FFD600")}
+        </section>"""
 
-    cards_html = "\n".join(
-        f"""
+    def _std_card(num: int, title: str, plot_html: str, bullets: List[str], accent: str) -> str:
+        return f"""
         <section class="chart-card" id="chart-card-{num}">
             <h2 class="chart-title">{title}</h2>
             <div class="chart-plot-wrap">
@@ -3306,8 +3490,143 @@ def build_interactive_dashboard(
             </div>
             {_render_takeaways_box(num, bullets, accent_color=accent)}
         </section>"""
-        for num, title, plot_html, bullets, accent in charts_spec
-    )
+
+    cards_html = "\n".join([
+        _std_card(1, f"1. Foreign Futures Flow &amp; Running Cost Basis vs S50 Price ({_esc_html(front_series)})", chart1_html, c1_bullets, "#00E5FF"),
+        _std_card(2, "2. Volatility Regime (ATM IV vs Valid Daily Realized Volatility)", chart2_html, c2_bullets, "#BA68C8"),
+        card3_html,
+        _std_card(4, f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})", chart4_html, c4_bullets, "#FF4081"),
+        card5_html,
+    ])
+
+    # Status badges (generated timestamp, stale warning, rollover/DTE, data quality)
+    now_bkk_dt = datetime.datetime.now(BKK_TZ)
+    gen_ts_txt = generated_at_bkk if generated_at_bkk else now_bkk_dt.strftime("%H:%M")
+    badges_html_parts: List[str] = [
+        f'<span class="badge badge-info">Generated {_esc_html(gen_ts_txt)} ICT</span>'
+    ]
+    try:
+        td_date = datetime.datetime.strptime(str(trade_date)[:10], "%Y-%m-%d").date()
+        age_days = (now_bkk_dt.date() - td_date).days
+        if age_days > 1:
+            badges_html_parts.append(
+                f'<span class="badge badge-warn">⚠️ Stale EOD: {_esc_html(trade_date)} ({age_days}d old)</span>'
+            )
+    except (TypeError, ValueError):
+        pass
+
+    n_oi_pct = next_series_info.get("oi_pct") if next_series_info else None
+    n_spread = next_series_info.get("spread") if next_series_info else None
+    n_dte = next_series_info.get("dte") if next_series_info else None
+    n_exp = next_series_info.get("expiry") if next_series_info else None
+    if front_dte is not None or next_series_info is not None:
+        ro_parts: List[str] = []
+        ro_warn = False
+        if front_dte is not None:
+            f_exp_sfx = f" ({front_expiry})" if front_expiry else ""
+            ro_parts.append(f"{front_series} DTE ~{int(round(front_dte))}d{f_exp_sfx}")
+            if front_dte <= 5:
+                ro_warn = True
+        if n_oi_pct is not None:
+            ro_parts.append(f"{next_series} {n_oi_pct:.0f}% OI")
+            if n_oi_pct >= 50:
+                ro_warn = True
+        if n_spread is not None:
+            ro_parts.append(f"Spread {n_spread:+.1f}")
+        if ro_parts:
+            prefix = "⚠️ Rollover: " if ro_warn else "Rollover: "
+            cls = "badge-warn" if ro_warn else "badge-info"
+            badges_html_parts.append(f'<span class="badge {cls}">{_esc_html(prefix + " · ".join(ro_parts))}</span>')
+
+    missing_dq: List[str] = []
+    if vol_time_series:
+        rv_valid_cnt = sum(
+            1 for v in vol_time_series
+            if v.get("rv_annualized") is not None and math.isfinite(float(v["rv_annualized"]))
+        )
+        if rv_valid_cnt == 0:
+            missing_dq.append(f"RV 0/{len(vol_time_series)}")
+    if volume_profile is not None:
+        vp_valid = volume_profile.get("valid_days", 0)
+        vp_warm = volume_profile.get("warmup_days", vp_valid)
+        if (
+            volume_profile.get("poc") is None
+            or volume_profile.get("vah") is None
+            or volume_profile.get("val") is None
+            or vp_valid < VOLUME_PROFILE_MIN_DAYS
+        ):
+            if vp_warm > vp_valid:
+                missing_dq.append(f"VP {vp_valid}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง (แท่งบาง {vp_warm}d)")
+            else:
+                missing_dq.append(f"VP {vp_valid}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง")
+    if late_session is not None:
+        if (
+            not late_session.get("has_data", True)
+            or late_session.get("late_fut_delta") is None
+            or late_session.get("late_basis_close") is None
+            or late_session.get("late_basis_delta") is None
+        ):
+            missing_dq.append("ท้ายตลาด n/a")
+
+    if missing_dq:
+        badges_html_parts.append(
+            f'<span class="badge badge-warn">⚠️ ขาดข้อมูล: {_esc_html(" · ".join(missing_dq))}</span>'
+        )
+    elif volume_profile is not None or late_session is not None:
+        badges_html_parts.append('<span class="badge badge-ok">✅ ข้อมูลครบ</span>')
+
+    badges_html = f'<div class="status-badges">{"".join(badges_html_parts)}</div>'
+
+    if has_next_panel:
+        n_px = float(next_ref) if next_ref is not None else float(
+            next_series_info.get("settlement") if (next_series_info and next_series_info.get("settlement") is not None) else futures_ref
+        )
+        n_dte_txt = f" · DTE ~{int(round(n_dte))}d" if n_dte is not None else ""
+        n_exp_txt = f" ({_esc_html(n_exp)})" if n_exp else ""
+        f_dte_txt = f" · DTE ~{int(round(front_dte))}d" if front_dte is not None else ""
+        f_exp_txt = f" ({_esc_html(front_expiry)})" if front_expiry else ""
+        meta_html = (
+            f'As of EOD <strong>{_esc_html(trade_date)}</strong> | '
+            f'<span data-series-panel="front">Ref Futures (<strong>{_esc_html(front_series)}</strong>): <strong>{futures_ref:.1f}</strong>{f_dte_txt}{f_exp_txt}</span>'
+            f'<span data-series-panel="next" class="series-hidden">Ref Futures (<strong>{_esc_html(next_series)}</strong>): <strong>{n_px:.1f}</strong>{n_dte_txt}{n_exp_txt}</span> | '
+            f'Flow Regime: <strong>{_esc_html(foreign_regime)}</strong>'
+        )
+        toggle_html = (
+            f'<div class="series-toggle" role="tablist" aria-label="Series selector">'
+            f'<button type="button" class="series-btn active" data-series="front" onclick="switchSeries(\'front\')">ปัจจุบัน: {_esc_html(front_series)}</button>'
+            f'<button type="button" class="series-btn" data-series="next" onclick="switchSeries(\'next\')">ถัดไป: {_esc_html(next_series)}</button>'
+            f'</div>'
+        )
+        toggle_script = """
+    <script>
+        function switchSeries(mode) {
+            document.querySelectorAll('.series-btn').forEach(function (btn) {
+                btn.classList.toggle('active', btn.getAttribute('data-series') === mode);
+            });
+            document.querySelectorAll('[data-series-panel]').forEach(function (el) {
+                el.classList.toggle('series-hidden', el.getAttribute('data-series-panel') !== mode);
+            });
+            ['chart-title-3', 'chart-title-5'].forEach(function (id) {
+                var h = document.getElementById(id);
+                if (h) {
+                    h.textContent = h.getAttribute('data-' + mode) || h.textContent;
+                }
+            });
+            if (window.Plotly && window.Plotly.Plots) {
+                document.querySelectorAll('[data-series-panel="' + mode + '"] .js-plotly-plot').forEach(function (plot) {
+                    try { window.Plotly.Plots.resize(plot); } catch (e) {}
+                });
+            }
+        }
+    </script>"""
+    else:
+        meta_html = (
+            f'As of EOD <strong>{_esc_html(trade_date)}</strong> | '
+            f'Ref Futures (<strong>{_esc_html(front_series)}</strong>): <strong>{futures_ref:.1f}</strong> | '
+            f'Flow Regime: <strong>{_esc_html(foreign_regime)}</strong>'
+        )
+        toggle_html = ""
+        toggle_script = ""
 
     final_html = f"""<!DOCTYPE html>
 <html lang="th">
@@ -3351,6 +3670,59 @@ def build_interactive_dashboard(
         }}
         .dashboard-meta strong {{
             color: #00E5FF;
+        }}
+        .status-badges {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 10px;
+        }}
+        .badge {{
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            border: 1px solid #334155;
+        }}
+        .badge-info {{
+            background-color: #0F2744;
+            color: #93C5FD;
+            border-color: #1D4ED8;
+        }}
+        .badge-warn {{
+            background-color: #3A250A;
+            color: #FCD34D;
+            border-color: #B45309;
+        }}
+        .badge-ok {{
+            background-color: #0B2E22;
+            color: #6EE7B7;
+            border-color: #059669;
+        }}
+        .series-toggle {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 12px;
+        }}
+        .series-btn {{
+            background-color: #0F172A;
+            color: #CBD5E1;
+            border: 1px solid #334155;
+            border-radius: 8px;
+            padding: 6px 14px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            cursor: pointer;
+        }}
+        .series-btn.active {{
+            background-color: #00E5FF;
+            color: #0D131F;
+            border-color: #00E5FF;
+        }}
+        .series-hidden {{
+            display: none !important;
         }}
         .chart-card {{
             background-color: #162030;
@@ -3420,13 +3792,14 @@ def build_interactive_dashboard(
         <header class="dashboard-header">
             <h1>SET50 PRE-MARKET QUANT RADAR</h1>
             <div class="dashboard-meta">
-                As of EOD <strong>{_esc_html(trade_date)}</strong> |
-                Ref Futures (<strong>{_esc_html(front_series)}</strong>): <strong>{futures_ref:.1f}</strong> |
-                Flow Regime: <strong>{_esc_html(foreign_regime)}</strong>
+                {meta_html}
             </div>
+            {badges_html}
+            {toggle_html}
         </header>
         {cards_html}
     </main>
+    {toggle_script}
 </body>
 </html>
 """
@@ -4046,6 +4419,7 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     print(f"[QUANT] Total Net GEX     : {total_net_gex:+.3f} MB/pt")
 
     # 6.2 Compute Next-Series Options Metrics (from real next_opts only; never copy front_series)
+    _next_metrics = None
     if next_series_info is not None and not next_opts.empty:
         _next_metrics = _compute_series_options_metrics(next_opts, next_ref, T_next, r_rf_next)
         if _next_metrics is not None:
@@ -4279,7 +4653,15 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         upper_1sd=upper_1sd,
         lower_1sd=lower_1sd,
         foreign_footprint=foreign_footprint,
-        vol_time_series=vol_time_series
+        vol_time_series=vol_time_series,
+        volume_profile=volume_profile,
+        late_session=late_session,
+        next_series_info=next_series_info,
+        next_series_metrics=_next_metrics,
+        next_ref=next_ref if next_series_info is not None else None,
+        front_dte=(expiry_front - t_0_dt).days,
+        front_expiry=_short_thai_date(expiry_front),
+        generated_at_bkk=datetime.datetime.now(BKK_TZ).strftime("%H:%M"),
     )
     print(f"[CHART] Interactive Plotly report generated: {html_file}")
 

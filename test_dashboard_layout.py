@@ -149,6 +149,139 @@ class TestDashboardLayout(unittest.TestCase):
             self.assertTrue(bool(ann.bgcolor))
             self.assertTrue(bool(ann.bordercolor))
 
+    def test_colliding_wall_and_max_pain_vlines_merge_cleanly(self):
+        import plotly.graph_objects as go
+
+        fig_all = go.Figure()
+        strikes = [950.0, 975.0, 1000.0, 1025.0, 1050.0]
+        vlines_all = [
+            {"x": 1000.0, "color": "#69F0AE", "text": "Call Wall: 1000", "prefer": "top"},
+            {"x": 1000.0, "color": "#FF5252", "text": "Put Wall: 1000", "prefer": "bottom"},
+            {"x": 1000.0, "color": "#FFD600", "text": "Max Pain: 1000", "prefer": "top"},
+        ]
+        pmr._add_non_overlapping_vlines(fig_all, vlines_all, strikes)
+        self.assertEqual(len(fig_all.layout.annotations), 1)
+        self.assertEqual(fig_all.layout.annotations[0].text, "C/P/MP: 1000")
+        self.assertEqual(len(fig_all.layout.shapes), 1)
+
+        fig_cp = go.Figure()
+        vlines_cp = [
+            {"x": 1000.0, "color": "#69F0AE", "text": "Call Wall: 1000", "prefer": "top"},
+            {"x": 1000.0, "color": "#FF5252", "text": "Put Wall: 1000", "prefer": "bottom"},
+        ]
+        pmr._add_non_overlapping_vlines(fig_cp, vlines_cp, strikes)
+        self.assertEqual(len(fig_cp.layout.annotations), 1)
+        self.assertEqual(fig_cp.layout.annotations[0].text, "C/P Wall: 1000")
+        self.assertEqual(len(fig_cp.layout.shapes), 1)
+
+    def test_dual_series_toggle_switches_chart3_chart5_and_meta(self):
+        next_res_df = pd.DataFrame([
+            {
+                "strike": 975.0, "call_oi": 100, "put_oi": 900, "iv": 0.13, "gamma": 0.002,
+                "call_gex_mb": 0.2, "put_gex_mb": -1.5, "net_gex_mb": -1.3, "cum_gex": -1.3,
+            },
+            {
+                "strike": 1000.0, "call_oi": 2000, "put_oi": 1800, "iv": 0.125, "gamma": 0.003,
+                "call_gex_mb": 3.0, "put_gex_mb": -2.7, "net_gex_mb": 0.3, "cum_gex": -1.0,
+            },
+        ])
+        next_metrics = {
+            "res_df": next_res_df,
+            "gamma_flip_val": 964.2,
+            "call_wall": 1000.0,
+            "put_wall": 1000.0,
+            "max_pain": 1000.0,
+            "upper_1sd": 999.3,
+            "lower_1sd": 983.7,
+        }
+        html_path = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=998.7,
+            front_series="S50Z26",
+            next_series="S50H27",
+            res_df=self.res_df,
+            gamma_flip_cum=996.1,
+            call_wall=1100.0,
+            put_wall=950.0,
+            max_pain=1010.0,
+            iv_df_front=self.iv_front,
+            iv_df_next=self.iv_next,
+            foreign_regime="Short Covering",
+            upper_1sd=1004.8,
+            lower_1sd=992.6,
+            foreign_footprint=self.foreign_footprint,
+            vol_time_series=self.vol_time_series,
+            write_public_index=False,
+            next_ref=991.5,
+            next_series_info={"series": "S50H27", "settlement": 991.5, "spread": -7.2, "oi_pct": 67.3, "dte": 95, "expiry": "30 มี.ค."},
+            next_series_metrics=next_metrics,
+            front_dte=4,
+            front_expiry="29 ธ.ค.",
+            generated_at_bkk="06:46",
+        )
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        # Toggle UI and JS exist
+        self.assertIn("switchSeries('front')", html)
+        self.assertIn("switchSeries('next')", html)
+        self.assertIn("function switchSeries(mode)", html)
+        self.assertIn("Plotly.Plots.resize", html)
+        # 7 Plotly plots total (Charts 1, 2, 4 + front/next for Charts 3 & 5)
+        self.assertEqual(len(re.findall(r"Plotly\.newPlot\(", html)), 7)
+        # Merged wall label in next_series Chart 3/5 (Plotly JSON escapes '/' as '\u002f')
+        html_norm = html.replace(r"\u002f", "/")
+        self.assertIn("C/P Wall: 1000", html_norm)
+        self.assertIn("C/P/MP: 1000", html_norm)
+        self.assertIn("C/P wall 1000 · MP 1000", html)
+        self.assertIn("991.5", html)
+        self.assertIn("964.2", html)
+
+    def test_rollover_data_quality_and_stale_badges(self):
+        stale_date = "2020-01-02"
+        stale_file = f"premarket_report_{stale_date}.html"
+        try:
+            html_path = pmr.build_interactive_dashboard(
+                trade_date=stale_date,
+                futures_ref=998.7,
+                front_series="S50Z26",
+                next_series="S50H27",
+                res_df=self.res_df,
+                gamma_flip_cum=996.1,
+                call_wall=1100.0,
+                put_wall=950.0,
+                max_pain=1010.0,
+                iv_df_front=self.iv_front,
+                iv_df_next=self.iv_next,
+                foreign_regime="Short Covering",
+                vol_time_series=[
+                    {"date": "2020-01-01", "atm_iv": 0.11, "rv_annualized": None},
+                    {"date": "2020-01-02", "atm_iv": 0.12, "rv_annualized": None},
+                ],
+                volume_profile={"poc": None, "vah": None, "val": None, "valid_days": 0, "warmup_days": 20},
+                late_session={"has_data": False, "late_fut_delta": None, "late_basis_close": None, "late_basis_delta": None},
+                next_series_info={"series": "S50H27", "settlement": 991.5, "spread": -7.2, "oi_pct": 67.3, "dte": 95, "expiry": "30 มี.ค."},
+                front_dte=4,
+                front_expiry="29 ธ.ค.",
+                generated_at_bkk="06:46",
+                write_public_index=False,
+            )
+            with open(html_path, "r", encoding="utf-8") as f:
+                html = f.read()
+
+            self.assertIn("Generated 06:46 ICT", html)
+            self.assertIn("⚠️ Stale EOD: 2020-01-02", html)
+            self.assertIn("⚠️ Rollover:", html)
+            self.assertIn("S50H27 67% OI", html)
+            self.assertIn("S50Z26 DTE ~4d (29 ธ.ค.)", html)
+            self.assertIn("⚠️ ขาดข้อมูล:", html)
+            self.assertIn("RV 0/2", html)
+            self.assertIn("VP 0/5 วันครบแท่ง (แท่งบาง 20d)", html)
+            self.assertIn("ท้ายตลาด n/a", html)
+        finally:
+            if os.path.exists(stale_file):
+                os.remove(stale_file)
+
 
 if __name__ == "__main__":
     unittest.main()
