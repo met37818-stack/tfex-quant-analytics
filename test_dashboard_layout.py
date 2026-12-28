@@ -222,11 +222,21 @@ class TestDashboardLayout(unittest.TestCase):
         with open(html_path, "r", encoding="utf-8") as f:
             html = f.read()
 
-        # Toggle UI and JS exist
+        # Toggle UI and JS exist (both/front/next + resize handler)
+        self.assertIn("switchSeries('both')", html)
         self.assertIn("switchSeries('front')", html)
         self.assertIn("switchSeries('next')", html)
         self.assertIn("function switchSeries(mode)", html)
+        self.assertIn("window.addEventListener('resize', resizeVisiblePlots)", html)
         self.assertIn("Plotly.Plots.resize", html)
+        # Side-by-side grids for Chart 3 and Chart 5, both visible by default
+        self.assertIn('data-series-grid="3"', html)
+        self.assertIn('data-series-grid="5"', html)
+        self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", html)
+        self.assertNotIn('data-series-panel="next" class="series-hidden"', html)
+        # Chart 4 stays a single overlaid chart (no side-by-side grid)
+        c4_section = html.split('id="chart-card-4"', 1)[1].split('id="chart-card-5"', 1)[0]
+        self.assertNotIn("dual-series-grid", c4_section)
         # 7 Plotly plots total (Charts 1, 2, 4 + front/next for Charts 3 & 5)
         self.assertEqual(len(re.findall(r"Plotly\.newPlot\(", html)), 7)
         # Merged wall label in next_series Chart 3/5 (Plotly JSON escapes '/' as '\u002f')
