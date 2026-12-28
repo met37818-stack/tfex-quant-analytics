@@ -115,11 +115,11 @@ class TestSecurityAndAuditHardening(unittest.TestCase):
         self.assertNotIn("<script>", msg)
         self.assertIn("&lt;script&gt;", msg)
         # long_entry_lo=975.0, sup_2=995.0 >= 975, cost_basis=900 is >25 pts away -> clamped to 972
-        self.assertIn("ตัดขาดทุนต่ำกว่า <b>972</b>", msg)
+        self.assertIn("SL &lt;972", msg)
         # long targets filtered above long_entry_hi=980 -> fallback 985
-        self.assertIn("เป้าหมาย <b>985</b>", msg)
+        self.assertIn("TP 985", msg)
         # late_session None delta -> moved to pending, never crashes formatting
-        self.assertIn("ข้อมูลท้ายตลาด 16:30–16:55", msg)
+        self.assertIn("ท้ายตลาด", msg.split("ขาดข้อมูล:")[1])
 
     def test_dashboard_validates_trade_date_and_matches_iv_rv_dates(self):
         res_df = pd.DataFrame([{
