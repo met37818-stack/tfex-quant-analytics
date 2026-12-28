@@ -3114,6 +3114,16 @@ def build_interactive_dashboard(
     # ====================================================
     # Chart 3: Net GEX Profile by Strike (front + optional next)
     # ====================================================
+    def _fmt_gex(val: float, unit_scale: float = 1.0, unit_label: str = "MB/pt") -> str:
+        scaled = float(val) * unit_scale
+        if abs(scaled) < 1e-12:
+            return f"0 {unit_label}"
+        if abs(scaled) >= 1.0:
+            return f"{scaled:+.2f} {unit_label}"
+        if abs(scaled) >= 0.01:
+            return f"{scaled:+.3f} {unit_label}"
+        return f"{scaled:+.4f} {unit_label}"
+
     def _build_chart3_gex(
         series_name: str,
         ref_px: float,
@@ -3126,16 +3136,52 @@ def build_interactive_dashboard(
         l1sd: Optional[float],
     ) -> Tuple[go.Figure, List[str], List[float]]:
         fig = go.Figure()
+        max_abs_gex = (
+            float(gex_df["net_gex_mb"].abs().max())
+            if (not gex_df.empty and "net_gex_mb" in gex_df.columns)
+            else 0.0
+        )
+        # Choose display scale so small near-expiry GEX never collapses to +0.00 / 0.00
+        if 0.0 < max_abs_gex < 0.001:
+            gex_scale, gex_unit, gex_hover_fmt = 1e6, "THB/pt", "+,.1f"
+        elif 0.0 < max_abs_gex < 0.05:
+            gex_scale, gex_unit, gex_hover_fmt = 1e3, "kTHB/pt", "+,.2f"
+        else:
+            gex_scale, gex_unit, gex_hover_fmt = 1.0, "MB/pt", "+,.3f"
+
+        y_vals = (gex_df["net_gex_mb"] * gex_scale) if not gex_df.empty else []
         colors = ["#00E676" if x >= 0 else "#FF1744" for x in gex_df["net_gex_mb"]] if not gex_df.empty else []
+
+        # 1-SD shaded band behind bars (replaces extra 1-SD vlines to keep chart clean)
+        if u1sd is not None and l1sd is not None and math.isfinite(float(u1sd)) and math.isfinite(float(l1sd)):
+            x0_sd, x1_sd = min(float(l1sd), float(u1sd)), max(float(l1sd), float(u1sd))
+            fig.add_vrect(
+                x0=x0_sd,
+                x1=x1_sd,
+                fillcolor="rgba(179, 136, 255, 0.14)",
+                line_width=1,
+                line_color="rgba(179, 136, 255, 0.35)",
+                layer="below",
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=[None], y=[None], mode="markers",
+                    marker=dict(size=10, color="rgba(179, 136, 255, 0.45)", symbol="square"),
+                    name=f"1-SD Band ({x0_sd:.1f}–{x1_sd:.1f})",
+                    hoverinfo="skip",
+                )
+            )
+
         fig.add_trace(
             go.Bar(
                 x=gex_df["strike"] if not gex_df.empty else [],
-                y=gex_df["net_gex_mb"] if not gex_df.empty else [],
+                y=y_vals,
                 marker_color=colors,
-                name="Net GEX (MB/pt)",
-                hovertemplate="<b>Strike %{x}</b><br>Net GEX: %{y:.2f} MB/pt<extra></extra>"
+                name=f"Net GEX ({gex_unit})",
+                hovertemplate=f"<b>Strike %{{x}}</b><br>Net GEX: %{{y:{gex_hover_fmt}}} {gex_unit}<extra></extra>"
             )
         )
+        # Keep only F, Gamma Flip, and merged Walls vlines
         vlines = [
             {"x": ref_px, "width": 2.0, "dash": "dash", "color": "#00E5FF", "text": f"F: {ref_px:.1f}", "font_size": 10.5, "prefer": "top"},
         ]
@@ -3143,24 +3189,20 @@ def build_interactive_dashboard(
             vlines.append({"x": c_wall, "width": 1.5, "dash": "dashdot", "color": "#69F0AE", "text": f"Call Wall: {c_wall:.0f}", "font_size": 10.0, "prefer": "top"})
         if p_wall is not None:
             vlines.append({"x": p_wall, "width": 1.5, "dash": "dashdot", "color": "#FF5252", "text": f"Put Wall: {p_wall:.0f}", "font_size": 10.0, "prefer": "bottom"})
-        if u1sd is not None:
-            vlines.append({"x": u1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Upper 1-SD: {u1sd:.1f}", "font_size": 9.5, "prefer": "bottom"})
-        if l1sd is not None:
-            vlines.append({"x": l1sd, "width": 1.5, "dash": "dot", "color": "#B388FF", "text": f"Lower 1-SD: {l1sd:.1f}", "font_size": 9.5, "prefer": "top"})
         if flip_val is not None and math.isfinite(float(flip_val)):
             vlines.append({"x": flip_val, "width": 2.5, "dash": "dot", "color": "#FFD600", "text": f"Flip: {flip_val:.1f}", "font_size": 10.5, "prefer": "bottom"})
 
         strikes_list = [float(s) for s in gex_df["strike"].tolist()] if not gex_df.empty else []
         top_t, bot_t = _add_non_overlapping_vlines(fig, vlines, strikes_list)
-        m_t = 68 + top_t * 28
-        m_b = 48 + bot_t * 28
+        m_t = 76 + top_t * 28
+        m_b = 54 + bot_t * 28
         fig.update_layout(**_base_layout(
             height=320 + m_t + m_b,
-            margin=dict(l=64, r=42, t=m_t, b=m_b),
-            legend_y=1.05 + top_t * 0.11,
+            margin=dict(l=72, r=42, t=m_t, b=m_b),
+            legend_y=1.06 + top_t * 0.11,
         ))
         fig.update_xaxes(gridcolor="#26354A", fixedrange=True)
-        fig.update_yaxes(title_text="Net GEX (MB/pt)", gridcolor="#26354A", fixedrange=True)
+        fig.update_yaxes(title_text=f"Net GEX ({gex_unit})", gridcolor="#26354A", fixedrange=True)
 
         total_gex_mb = float(gex_df["net_gex_mb"].sum()) if not gex_df.empty else 0.0
         bullets: List[str] = []
@@ -3177,16 +3219,26 @@ def build_interactive_dashboard(
         opt_txt = _format_opt_wall_summary(c_wall, p_wall, mp_val)
         walls_txt = f"Opt <code>{_esc_html(opt_txt)}</code>"
         if u1sd is not None and l1sd is not None:
-            walls_txt += f" | กรอบ 1-SD <code>{l1sd:.1f} – {u1sd:.1f}</code>"
+            walls_txt += f" | แถบ 1-SD <code>{l1sd:.1f} – {u1sd:.1f}</code>"
         bullets.append(f"<strong>แนวสำคัญ ({_esc_html(series_name)}):</strong> {walls_txt}")
 
         if not gex_df.empty:
             pos_row = gex_df.loc[gex_df["net_gex_mb"].idxmax()]
             neg_row = gex_df.loc[gex_df["net_gex_mb"].idxmin()]
+            pos_val = float(pos_row["net_gex_mb"])
+            neg_val = float(neg_row["net_gex_mb"])
+            peak_parts: List[str] = []
+            if pos_val > 0:
+                peak_parts.append(f"บวกสูงสุดที่ Strike <code>{float(pos_row['strike']):.0f}</code>: <code>{_fmt_gex(pos_val, gex_scale, gex_unit)}</code>")
+            else:
+                peak_parts.append(f"สูงสุดที่ Strike <code>{float(pos_row['strike']):.0f}</code>: <code>{_fmt_gex(pos_val, gex_scale, gex_unit)}</code>")
+            if neg_val < 0:
+                peak_parts.append(f"ลบสูงสุดที่ Strike <code>{float(neg_row['strike']):.0f}</code>: <code>{_fmt_gex(neg_val, gex_scale, gex_unit)}</code>")
+            else:
+                peak_parts.append(f"ต่ำสุดที่ Strike <code>{float(neg_row['strike']):.0f}</code>: <code>{_fmt_gex(neg_val, gex_scale, gex_unit)}</code>")
             bullets.append(
-                f"<strong>Net GEX รวม:</strong> <code>{total_gex_mb:+.2f} MB/pt</code> "
-                f"(บวกสูงสุดที่ Strike <code>{float(pos_row['strike']):.0f}</code>: <code>{float(pos_row['net_gex_mb']):+.2f}</code> | "
-                f"ลบสูงสุดที่ Strike <code>{float(neg_row['strike']):.0f}</code>: <code>{float(neg_row['net_gex_mb']):+.2f}</code>)"
+                f"<strong>Net GEX รวม:</strong> <code>{_fmt_gex(total_gex_mb, gex_scale, gex_unit)}</code> "
+                f"({' | '.join(peak_parts)})"
             )
         return fig, bullets, strikes_list
 
@@ -3226,11 +3278,30 @@ def build_interactive_dashboard(
     c_front = pd.DataFrame()
     p_front = pd.DataFrame()
     c_next = pd.DataFrame()
+    iv_clipped_count = 0
+    iv_cap_pct = 45.0
+
+    def _clip_iv_outliers(df: pd.DataFrame) -> Tuple[pd.DataFrame, int, float]:
+        if df.empty:
+            return df, 0, 45.0
+        vals = df["iv"].astype(float)
+        med = float(vals.median()) if len(vals) else 0.15
+        cap = max(0.45, med * 2.5)
+        keep_mask = (vals > 0.0) & (vals <= cap)
+        return df[keep_mask].copy(), int((~keep_mask).sum()), cap * 100.0
+
+    n_term_ref = float(next_ref) if next_ref is not None else float(
+        next_series_info.get("settlement") if (next_series_info and next_series_info.get("settlement") is not None) else futures_ref
+    )
 
     if not iv_df_front.empty:
         _front_otypes = iv_df_front["option_type"].astype(str).str.strip().str.upper()
-        c_front = iv_df_front[(_front_otypes == "C") & (iv_df_front["iv"].notnull())].sort_values("strike")
-        p_front = iv_df_front[(_front_otypes == "P") & (iv_df_front["iv"].notnull())].sort_values("strike")
+        c_front_raw = iv_df_front[(_front_otypes == "C") & (iv_df_front["iv"].notnull())].sort_values("strike")
+        p_front_raw = iv_df_front[(_front_otypes == "P") & (iv_df_front["iv"].notnull())].sort_values("strike")
+        c_front, _c_clip, _c_cap = _clip_iv_outliers(c_front_raw)
+        p_front, _p_clip, _p_cap = _clip_iv_outliers(p_front_raw)
+        iv_clipped_count += _c_clip + _p_clip
+        iv_cap_pct = max(iv_cap_pct, _c_cap, _p_cap)
         if not c_front.empty:
             fig4.add_trace(
                 go.Scatter(
@@ -3254,7 +3325,10 @@ def build_interactive_dashboard(
 
     if not iv_df_next.empty and next_series != front_series:
         _next_otypes = iv_df_next["option_type"].astype(str).str.strip().str.upper()
-        c_next = iv_df_next[(_next_otypes == "C") & (iv_df_next["iv"].notnull())].sort_values("strike")
+        c_next_raw = iv_df_next[(_next_otypes == "C") & (iv_df_next["iv"].notnull())].sort_values("strike")
+        c_next, _n_clip, _n_cap = _clip_iv_outliers(c_next_raw)
+        iv_clipped_count += _n_clip
+        iv_cap_pct = max(iv_cap_pct, _n_cap)
         if not c_next.empty:
             fig4.add_trace(
                 go.Scatter(
@@ -3277,11 +3351,11 @@ def build_interactive_dashboard(
         [{"x": futures_ref, "width": 1.5, "dash": "dash", "color": "#B0BEC5", "text": f"F: {futures_ref:.1f}", "font_size": 10.0, "prefer": "top"}],
         c4_strikes,
     )
-    c4_margin_t = 68 + top_tiers_4 * 26
+    c4_margin_t = 72 + top_tiers_4 * 26
     fig4.update_layout(**_base_layout(
         height=320 + c4_margin_t + 48,
         margin=dict(l=64, r=36, t=c4_margin_t, b=48),
-        legend_y=1.05 + top_tiers_4 * 0.10,
+        legend_y=1.06 + top_tiers_4 * 0.10,
     ))
     fig4.update_xaxes(gridcolor="#26354A", fixedrange=True)
     fig4.update_yaxes(title_text="Implied Volatility (%)", gridcolor="#26354A", fixedrange=True)
@@ -3296,9 +3370,9 @@ def build_interactive_dashboard(
             avg_c = float(otm_calls["iv"].mean() * 100.0) if not otm_calls.empty else float(c_front["iv"].mean() * 100.0)
             skew_diff = avg_p - avg_c
             if skew_diff > 1.0:
-                skew_note = f"Put IV สูงกว่า Call IV (<code>{skew_diff:+.2f}%</code>) — ตลาดให้น้ำหนักประกันความเสี่ยงขาลง (Downside Hedging)"
+                skew_note = f"Put IV สูงกว่า Call IV (<code>+{abs(skew_diff):.2f}%</code>) — ตลาดให้น้ำหนักประกันความเสี่ยงขาลง (Downside Hedging)"
             elif skew_diff < -1.0:
-                skew_note = f"Call IV สูงกว่า Put IV (<code>{skew_diff:+.2f}%</code>) — มีแรงเก็งกำไร/ป้องกันความเสี่ยงขาขึ้นเด่น"
+                skew_note = f"Call IV สูงกว่า Put IV (<code>+{abs(skew_diff):.2f}%</code>) — มีแรงเก็งกำไร/ป้องกันความเสี่ยงขาขึ้นเด่น"
             else:
                 skew_note = f"Put IV และ Call IV ใกล้เคียงกัน (<code>{skew_diff:+.2f}%</code>) — ความคาดหวังความเสี่ยงสองฝั่งสมดุล"
             c4_bullets.append(f"<strong>โครงสร้าง Skew ({_esc_html(front_series)}):</strong> {skew_note}")
@@ -3313,13 +3387,21 @@ def build_interactive_dashboard(
                 f"<strong>Put IV ใกล้ ATM (Strike {float(atm_p_row['strike']):.0f}):</strong> <code>{float(atm_p_row['iv']) * 100.0:.2f}%</code>"
             )
         if not c_next.empty and not c_front.empty:
-            front_atm_iv = float(c_front.iloc[(c_front["strike"] - futures_ref).abs().argsort()[:1]].iloc[0]["iv"] * 100.0)
-            next_atm_iv = float(c_next.iloc[(c_next["strike"] - futures_ref).abs().argsort()[:1]].iloc[0]["iv"] * 100.0)
+            f_atm_row = c_front.iloc[(c_front["strike"] - futures_ref).abs().argsort()[:1]].iloc[0]
+            n_atm_row = c_next.iloc[(c_next["strike"] - n_term_ref).abs().argsort()[:1]].iloc[0]
+            front_atm_iv = float(f_atm_row["iv"] * 100.0)
+            next_atm_iv = float(n_atm_row["iv"] * 100.0)
             term_diff = next_atm_iv - front_atm_iv
             term_state = "Contango (ซีรีส์ถัดไปแพงกว่า)" if term_diff >= 0 else "Backwardation (ซีรีส์ใกล้แพงกว่า)"
             c4_bullets.append(
                 f"<strong>Term Structure ({_esc_html(front_series)} vs {_esc_html(next_series)}):</strong> "
-                f"<code>{front_atm_iv:.2f}%</code> vs <code>{next_atm_iv:.2f}%</code> ({term_state})"
+                f"@{float(f_atm_row['strike']):.0f} <code>{front_atm_iv:.2f}%</code> vs "
+                f"@{float(n_atm_row['strike']):.0f} <code>{next_atm_iv:.2f}%</code> ({term_state})"
+            )
+        if iv_clipped_count > 0:
+            c4_bullets.append(
+                f"<strong>หมายเหตุคุณภาพ IV:</strong> ตัดค่าผิดปกติ (Outlier) <code>{iv_clipped_count}</code> จุด "
+                f"ที่สูงเกิน <code>{iv_cap_pct:.0f}%</code> ออกจากกราฟ (มักเกิดจาก OTM สภาพคล่องต่ำ)"
             )
     else:
         c4_bullets.append(
@@ -3359,17 +3441,17 @@ def build_interactive_dashboard(
         if c_wall is not None:
             vlines.append({"x": c_wall, "width": 1.5, "dash": "dashdot", "color": "#69F0AE", "text": f"Call Wall: {c_wall:.0f}", "font_size": 10.0, "prefer": "top"})
         if p_wall is not None:
-            vlines.append({"x": p_wall, "width": 1.5, "dash": "dashdot", "color": "#FF5252", "text": f"Put Wall: {p_wall:.0f}", "font_size": 10.0, "prefer": "bottom"})
+            vlines.append({"x": p_wall, "width": 1.5, "dash": "dashdot", "color": "#FF5252", "text": f"Put Wall: {p_wall:.0f}", "font_size": 10.0, "prefer": "top"})
         if mp_val is not None:
             vlines.append({"x": mp_val, "width": 2.0, "dash": "dash", "color": "#FFD600", "text": f"Max Pain: {mp_val:.0f}", "font_size": 10.5, "prefer": "top"})
 
-        top_t, bot_t = _add_non_overlapping_vlines(fig, vlines, strikes_list)
-        m_t = 68 + top_t * 26
-        m_b = 54 + bot_t * 26
+        top_t, _ = _add_non_overlapping_vlines(fig, vlines, strikes_list)
+        m_t = 76 + top_t * 28
+        m_b = 58
         fig.update_layout(**_base_layout(
             height=320 + m_t + m_b,
             margin=dict(l=64, r=36, t=m_t, b=m_b),
-            legend_y=1.05 + top_t * 0.10,
+            legend_y=1.06 + top_t * 0.11,
         ))
         fig.update_layout(barmode="group")
         fig.update_xaxes(title_text="Strike Price", gridcolor="#26354A", fixedrange=True)
@@ -3392,12 +3474,12 @@ def build_interactive_dashboard(
                 f"Put OI หนาสุดที่ Strike <code>{float(top_put_row['strike']):.0f}</code> "
                 f"(<code>{int(top_put_row['put_oi']):,}</code> สัญญา)"
             )
+            opt_wall_txt = _format_opt_wall_summary(c_wall, p_wall, mp_val)
+            mp_tail = ""
             if mp_val is not None:
                 mp_gap = ref_px - mp_val
-                bullets.append(
-                    f"<strong>Max Pain ({mp_val:.0f}):</strong> S50 ล่าสุดอยู่ที่ <code>{ref_px:.1f}</code> "
-                    f"(ห่างจาก Max Pain <code>{mp_gap:+.1f}</code> จุด)"
-                )
+                mp_tail = f" | S50 <code>{ref_px:.1f}</code> (ห่าง Max Pain <code>{mp_gap:+.1f}</code> จุด)"
+            bullets.append(f"<strong>แนวโครงสร้าง (C/P/MP):</strong> <code>{_esc_html(opt_wall_txt)}</code>{mp_tail}")
         else:
             mp_str = f"{mp_val:.0f}" if mp_val is not None else "n/a"
             bullets.append(f"<strong>Max Pain:</strong> <code>{mp_str}</code> (ไม่มีข้อมูลกระจายตัว OI ราย Strike)")
@@ -3521,10 +3603,12 @@ def build_interactive_dashboard(
     badges_html_parts: List[str] = [
         f'<span class="badge badge-info">Generated {_esc_html(gen_ts_txt)} ICT</span>'
     ]
+    is_stale_eod = False
     try:
         td_date = datetime.datetime.strptime(str(trade_date)[:10], "%Y-%m-%d").date()
         age_days = (now_bkk_dt.date() - td_date).days
         if age_days > 1:
+            is_stale_eod = True
             badges_html_parts.append(
                 f'<span class="badge badge-warn">⚠️ Stale EOD: {_esc_html(trade_date)} ({age_days}d old)</span>'
             )
@@ -3535,9 +3619,9 @@ def build_interactive_dashboard(
     n_spread = next_series_info.get("spread") if next_series_info else None
     n_dte = next_series_info.get("dte") if next_series_info else None
     n_exp = next_series_info.get("expiry") if next_series_info else None
+    ro_warn = False
     if front_dte is not None or next_series_info is not None:
         ro_parts: List[str] = []
-        ro_warn = False
         if front_dte is not None:
             f_exp_sfx = f" ({front_expiry})" if front_expiry else ""
             ro_parts.append(f"{front_series} DTE ~{int(round(front_dte))}d{f_exp_sfx}")
@@ -3555,6 +3639,7 @@ def build_interactive_dashboard(
             badges_html_parts.append(f'<span class="badge {cls}">{_esc_html(prefix + " · ".join(ro_parts))}</span>')
 
     missing_dq: List[str] = []
+    partial_dq: List[str] = []
     if vol_time_series:
         rv_valid_cnt = sum(
             1 for v in vol_time_series
@@ -3562,6 +3647,8 @@ def build_interactive_dashboard(
         )
         if rv_valid_cnt == 0:
             missing_dq.append(f"RV 0/{len(vol_time_series)}")
+        elif rv_valid_cnt < len(vol_time_series):
+            partial_dq.append(f"RV {rv_valid_cnt}/{len(vol_time_series)}")
     if volume_profile is not None:
         vp_valid = volume_profile.get("valid_days", 0)
         vp_warm = volume_profile.get("warmup_days", vp_valid)
@@ -3583,10 +3670,25 @@ def build_interactive_dashboard(
             or late_session.get("late_basis_delta") is None
         ):
             missing_dq.append("ท้ายตลาด n/a")
+    if has_next_panel:
+        # Next series currently has no RV/VP/late-session series-specific feed
+        partial_dq.append("Next RV/VP/ท้ายตลาด n/a")
 
     if missing_dq:
         badges_html_parts.append(
             f'<span class="badge badge-warn">⚠️ ขาดข้อมูล: {_esc_html(" · ".join(missing_dq))}</span>'
+        )
+    elif is_stale_eod or ro_warn or partial_dq or iv_clipped_count > 0:
+        notes: List[str] = []
+        if is_stale_eod:
+            notes.append("EOD เก่า")
+        if ro_warn:
+            notes.append("ช่วง Rollover")
+        if iv_clipped_count > 0:
+            notes.append(f"ตัด IV spike {iv_clipped_count} จุด")
+        notes.extend(partial_dq)
+        badges_html_parts.append(
+            f'<span class="badge badge-warn">⚠️ EOD/Chain ครบ · {_esc_html(" / ".join(notes))}</span>'
         )
     elif volume_profile is not None or late_session is not None:
         badges_html_parts.append('<span class="badge badge-ok">✅ ข้อมูลครบ</span>')

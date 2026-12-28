@@ -292,6 +292,126 @@ class TestDashboardLayout(unittest.TestCase):
             if os.path.exists(stale_file):
                 os.remove(stale_file)
 
+    def test_chart3_gex_scaling_peak_labels_and_shaded_1sd_band(self):
+        tiny_res_df = pd.DataFrame([
+            {
+                "strike": 980.0, "call_oi": 100, "put_oi": 50, "iv": 0.12, "gamma": 0.002,
+                "call_gex_mb": 0.0012, "put_gex_mb": -0.0002, "net_gex_mb": 0.0010, "cum_gex": 0.0010,
+            },
+            {
+                "strike": 1000.0, "call_oi": 300, "put_oi": 100, "iv": 0.11, "gamma": 0.003,
+                "call_gex_mb": 0.0028, "put_gex_mb": -0.0008, "net_gex_mb": 0.0020, "cum_gex": 0.0030,
+            },
+        ])
+        html_path = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=998.7,
+            front_series="S50Z26",
+            next_series="S50H27",
+            res_df=tiny_res_df,
+            gamma_flip_cum=996.1,
+            call_wall=1000.0,
+            put_wall=980.0,
+            max_pain=1000.0,
+            iv_df_front=self.iv_front,
+            iv_df_next=self.iv_next,
+            foreign_regime="Short Covering",
+            upper_1sd=1004.8,
+            lower_1sd=992.6,
+            write_public_index=False,
+        )
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        # Dynamic scale prevents +0.00 MB/pt
+        self.assertIn("kTHB/pt", html)
+        self.assertNotIn("+0.00 MB/pt", html)
+        # All bars positive -> must not falsely label a positive bar as ลบสูงสุด
+        self.assertNotIn("ลบสูงสุดที่ Strike", html)
+        self.assertIn("ต่ำสุดที่ Strike", html)
+        # 1-SD rendered as shaded band legend (Plotly JSON escapes en-dash as \u2013)
+        self.assertIn("1-SD Band (992.6–1004.8)", html.replace(r"\u2013", "–"))
+        self.assertNotIn("Upper 1-SD:", html)
+        self.assertNotIn("Lower 1-SD:", html)
+
+    def test_chart4_iv_outlier_clip_skew_sign_and_atm_term_alignment(self):
+        iv_front_spike = pd.DataFrame([
+            {"strike": 950.0, "option_type": "P", "iv": 0.11},
+            {"strike": 1000.0, "option_type": "P", "iv": 0.10},
+            {"strike": 1000.0, "option_type": "C", "iv": 0.10},
+            {"strike": 1050.0, "option_type": "C", "iv": 0.18},
+            {"strike": 1150.0, "option_type": "C", "iv": 0.78},  # OTM blowout spike
+        ])
+        iv_next_term = pd.DataFrame([
+            {"strike": 990.0, "option_type": "C", "iv": 0.125},
+            {"strike": 1000.0, "option_type": "C", "iv": 0.145},
+        ])
+        html_path = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=998.7,
+            front_series="S50Z26",
+            next_series="S50H27",
+            res_df=self.res_df,
+            gamma_flip_cum=996.1,
+            call_wall=1000.0,
+            put_wall=1000.0,
+            max_pain=1000.0,
+            iv_df_front=iv_front_spike,
+            iv_df_next=iv_next_term,
+            foreign_regime="Neutral",
+            next_ref=991.5,
+            write_public_index=False,
+        )
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        # Outlier 78% spike clipped and reported explicitly
+        self.assertIn("ตัดค่าผิดปกติ (Outlier)", html)
+        self.assertIn("<code>1</code> จุด", html)
+        # Call IV > Put IV: mean(10%, 18%) - 11% = 3.00%, must print positive (+3.00%) never (-3.00%)
+        self.assertIn("Call IV สูงกว่า Put IV (<code>+3.00%</code>)", html)
+        self.assertNotIn("(-3.00%)", html)
+        # Term structure compares @1000 (front) vs @990 (next_ref=991.5)
+        self.assertIn("@1000 <code>10.00%</code> vs @990 <code>12.50%</code>", html)
+        # Chart 5 takeaways keep explicit C/P/MP wall facts even when merged
+        self.assertIn("แนวโครงสร้าง (C/P/MP):", html)
+        self.assertIn("C/P wall 1000 · MP 1000", html)
+
+    def test_header_badge_not_misleading_during_rollover_or_partial(self):
+        html_path = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=998.7,
+            front_series="S50Z26",
+            next_series="S50H27",
+            res_df=self.res_df,
+            gamma_flip_cum=996.1,
+            call_wall=1100.0,
+            put_wall=950.0,
+            max_pain=1010.0,
+            iv_df_front=self.iv_front,
+            iv_df_next=self.iv_next,
+            foreign_regime="Short Covering",
+            vol_time_series=[
+                {"date": "2099-12-30", "atm_iv": 0.11, "rv_annualized": None},
+                {"date": "2099-12-31", "atm_iv": 0.12, "rv_annualized": 0.10},
+            ],
+            volume_profile={"poc": 995, "vah": 1005, "val": 985, "valid_days": 10, "warmup_days": 10},
+            late_session={"has_data": True, "late_fut_delta": 1.2, "late_basis_close": 0.5, "late_basis_delta": 0.1},
+            next_series_info={"series": "S50H27", "settlement": 991.5, "spread": -7.2, "oi_pct": 67.3, "dte": 95, "expiry": "30 มี.ค."},
+            next_series_metrics={"res_df": self.res_df, "gamma_flip_val": 964.2, "call_wall": 1000.0, "put_wall": 1000.0, "max_pain": 1000.0},
+            front_dte=4,
+            front_expiry="29 ธ.ค.",
+            write_public_index=False,
+        )
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        self.assertNotIn("✅ ข้อมูลครบ", html)
+        self.assertIn("⚠️ EOD/Chain ครบ", html)
+        self.assertIn("ช่วง Rollover", html)
+        self.assertIn("RV 1/2", html)
+        self.assertIn("Next RV/VP/ท้ายตลาด n/a", html)
+
 
 if __name__ == "__main__":
     unittest.main()
