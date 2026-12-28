@@ -3443,28 +3443,44 @@ def build_interactive_dashboard(
         chart5_next_html = fig5_next.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
         n_mp_val = next_series_metrics.get("max_pain")
         n_mp_str = f"{n_mp_val:.0f}" if n_mp_val is not None else "n/a"
+        c3_title_both = f"3. Net Gamma Exposure (GEX) Profile by Strike — {_esc_html(front_series)} vs {_esc_html(next_series)} (200 THB/pt)"
         c3_title_next = f"3. Net Gamma Exposure (GEX) Profile by Strike — {_esc_html(next_series)} (200 THB/pt)"
+        c5_title_both = f"5. Open Interest Distribution (Call vs Put) &amp; Max Pain — {_esc_html(front_series)} ({max_pain:.0f}) vs {_esc_html(next_series)} ({n_mp_str})"
         c5_title_next = f"5. Open Interest Distribution (Call vs Put) &amp; Max Pain ({n_mp_str}) — {_esc_html(next_series)}"
+        f_sub = f"ปัจจุบัน: {_esc_html(front_series)}"
+        n_sub = f"ถัดไป: {_esc_html(next_series)}"
         c3_body = (
-            f'<div data-series-panel="front"><div class="chart-plot-wrap">{chart3_html}</div>'
+            f'<div class="dual-series-grid" data-series-grid="3">'
+            f'<div class="dual-series-col" data-series-panel="front">'
+            f'<div class="series-subhead">{f_sub}</div>'
+            f'<div class="chart-plot-wrap">{chart3_html}</div>'
             f'{_render_takeaways_box(3, c3_bullets, accent_color="#00E676")}</div>'
-            f'<div data-series-panel="next" class="series-hidden"><div class="chart-plot-wrap">{chart3_next_html}</div>'
+            f'<div class="dual-series-col" data-series-panel="next">'
+            f'<div class="series-subhead series-subhead-next">{n_sub}</div>'
+            f'<div class="chart-plot-wrap">{chart3_next_html}</div>'
             f'{_render_takeaways_box(3, c3_bullets_next, accent_color="#00E676")}</div>'
+            f'</div>'
         )
         c5_body = (
-            f'<div data-series-panel="front"><div class="chart-plot-wrap">{chart5_html}</div>'
+            f'<div class="dual-series-grid" data-series-grid="5">'
+            f'<div class="dual-series-col" data-series-panel="front">'
+            f'<div class="series-subhead">{f_sub}</div>'
+            f'<div class="chart-plot-wrap">{chart5_html}</div>'
             f'{_render_takeaways_box(5, c5_bullets, accent_color="#FFD600")}</div>'
-            f'<div data-series-panel="next" class="series-hidden"><div class="chart-plot-wrap">{chart5_next_html}</div>'
+            f'<div class="dual-series-col" data-series-panel="next">'
+            f'<div class="series-subhead series-subhead-next">{n_sub}</div>'
+            f'<div class="chart-plot-wrap">{chart5_next_html}</div>'
             f'{_render_takeaways_box(5, c5_bullets_next, accent_color="#FFD600")}</div>'
+            f'</div>'
         )
         card3_html = f"""
         <section class="chart-card" id="chart-card-3">
-            <h2 class="chart-title" id="chart-title-3" data-front="{_esc_html(c3_title_front)}" data-next="{_esc_html(c3_title_next)}">{c3_title_front}</h2>
+            <h2 class="chart-title" id="chart-title-3" data-both="{_esc_html(c3_title_both)}" data-front="{_esc_html(c3_title_front)}" data-next="{_esc_html(c3_title_next)}">{c3_title_both}</h2>
             {c3_body}
         </section>"""
         card5_html = f"""
         <section class="chart-card" id="chart-card-5">
-            <h2 class="chart-title" id="chart-title-5" data-front="{_esc_html(c5_title_front)}" data-next="{_esc_html(c5_title_next)}">{c5_title_front}</h2>
+            <h2 class="chart-title" id="chart-title-5" data-both="{_esc_html(c5_title_both)}" data-front="{_esc_html(c5_title_front)}" data-next="{_esc_html(c5_title_next)}">{c5_title_both}</h2>
             {c5_body}
         </section>"""
     else:
@@ -3587,24 +3603,43 @@ def build_interactive_dashboard(
         f_exp_txt = f" ({_esc_html(front_expiry)})" if front_expiry else ""
         meta_html = (
             f'As of EOD <strong>{_esc_html(trade_date)}</strong> | '
-            f'<span data-series-panel="front">Ref Futures (<strong>{_esc_html(front_series)}</strong>): <strong>{futures_ref:.1f}</strong>{f_dte_txt}{f_exp_txt}</span>'
-            f'<span data-series-panel="next" class="series-hidden">Ref Futures (<strong>{_esc_html(next_series)}</strong>): <strong>{n_px:.1f}</strong>{n_dte_txt}{n_exp_txt}</span> | '
+            f'<span data-series-meta="front">Ref (<strong>{_esc_html(front_series)}</strong>): <strong>{futures_ref:.1f}</strong>{f_dte_txt}{f_exp_txt}</span>'
+            f'<span data-series-meta="sep"> | </span>'
+            f'<span data-series-meta="next">Ref (<strong>{_esc_html(next_series)}</strong>): <strong>{n_px:.1f}</strong>{n_dte_txt}{n_exp_txt}</span> | '
             f'Flow Regime: <strong>{_esc_html(foreign_regime)}</strong>'
         )
         toggle_html = (
             f'<div class="series-toggle" role="tablist" aria-label="Series selector">'
-            f'<button type="button" class="series-btn active" data-series="front" onclick="switchSeries(\'front\')">ปัจจุบัน: {_esc_html(front_series)}</button>'
+            f'<button type="button" class="series-btn active" data-series="both" onclick="switchSeries(\'both\')">เทียบคู่ (Side-by-Side)</button>'
+            f'<button type="button" class="series-btn" data-series="front" onclick="switchSeries(\'front\')">ปัจจุบัน: {_esc_html(front_series)}</button>'
             f'<button type="button" class="series-btn" data-series="next" onclick="switchSeries(\'next\')">ถัดไป: {_esc_html(next_series)}</button>'
             f'</div>'
         )
         toggle_script = """
     <script>
+        function resizeVisiblePlots() {
+            if (!(window.Plotly && window.Plotly.Plots)) return;
+            document.querySelectorAll('.js-plotly-plot').forEach(function (plot) {
+                if (plot.offsetParent !== null) {
+                    try { window.Plotly.Plots.resize(plot); } catch (e) {}
+                }
+            });
+        }
         function switchSeries(mode) {
             document.querySelectorAll('.series-btn').forEach(function (btn) {
                 btn.classList.toggle('active', btn.getAttribute('data-series') === mode);
             });
+            document.querySelectorAll('[data-series-grid]').forEach(function (grid) {
+                grid.classList.toggle('single-col', mode !== 'both');
+            });
             document.querySelectorAll('[data-series-panel]').forEach(function (el) {
-                el.classList.toggle('series-hidden', el.getAttribute('data-series-panel') !== mode);
+                var show = (mode === 'both') || (el.getAttribute('data-series-panel') === mode);
+                el.classList.toggle('series-hidden', !show);
+            });
+            document.querySelectorAll('[data-series-meta]').forEach(function (el) {
+                var kind = el.getAttribute('data-series-meta');
+                var show = (mode === 'both') || (kind === mode);
+                el.classList.toggle('series-hidden', !show);
             });
             ['chart-title-3', 'chart-title-5'].forEach(function (id) {
                 var h = document.getElementById(id);
@@ -3612,12 +3647,9 @@ def build_interactive_dashboard(
                     h.textContent = h.getAttribute('data-' + mode) || h.textContent;
                 }
             });
-            if (window.Plotly && window.Plotly.Plots) {
-                document.querySelectorAll('[data-series-panel="' + mode + '"] .js-plotly-plot').forEach(function (plot) {
-                    try { window.Plotly.Plots.resize(plot); } catch (e) {}
-                });
-            }
+            setTimeout(resizeVisiblePlots, 20);
         }
+        window.addEventListener('resize', resizeVisiblePlots);
     </script>"""
     else:
         meta_html = (
@@ -3648,7 +3680,7 @@ def build_interactive_dashboard(
             line-height: 1.55;
         }}
         .dashboard-container {{
-            max-width: 1120px;
+            max-width: 1400px;
             margin: 0 auto;
         }}
         .dashboard-header {{
@@ -3723,6 +3755,37 @@ def build_interactive_dashboard(
         }}
         .series-hidden {{
             display: none !important;
+        }}
+        .dual-series-grid {{
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 16px;
+            align-items: start;
+        }}
+        .dual-series-grid.single-col {{
+            grid-template-columns: minmax(0, 1fr);
+        }}
+        .dual-series-col {{
+            min-width: 0;
+        }}
+        .series-subhead {{
+            font-size: 0.9rem;
+            font-weight: 700;
+            color: #00E5FF;
+            margin: 0 0 8px;
+            padding: 4px 10px;
+            background-color: #0F172A;
+            border-left: 3px solid #00E5FF;
+            border-radius: 4px;
+        }}
+        .series-subhead-next {{
+            color: #FCD34D;
+            border-left-color: #FCD34D;
+        }}
+        @media (max-width: 960px) {{
+            .dual-series-grid {{
+                grid-template-columns: minmax(0, 1fr);
+            }}
         }}
         .chart-card {{
             background-color: #162030;
