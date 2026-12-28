@@ -101,9 +101,8 @@ class TestPlanRespectsGammaRegime(unittest.TestCase):
 class TestUnknownGammaIsItsOwnState(unittest.TestCase):
     def test_missing_flip_is_reported_not_guessed(self):
         msg = _playbook(gamma_flip_val=float("nan"), is_positive_gamma=None)
-        self.assertIn("โหมด: ยังไม่ทราบโซน", msg)
+        self.assertIn("โหมด: ยังไม่ทราบโซน (n/a)", msg)
         self.assertIn("GFlip n/a", msg)
-        self.assertIn("GFlip", msg.split("ขาดข้อมูล:")[1])
 
     def test_no_flip_means_the_watchlist_cannot_use_a_flip_level(self):
         msg = _playbook(gamma_flip_val=float("nan"), is_positive_gamma=None)
@@ -114,22 +113,21 @@ class TestThinDataIsNotPrinted(unittest.TestCase):
     def test_one_day_volume_profile_is_not_published(self):
         msg = _playbook(volume_profile={"poc": 995, "vah": 1003, "val": 994, "valid_days": 1, "warmup_days": 4})
         self.assertNotIn("POC 995", msg)
-        self.assertIn("VP 1/5 วันครบแท่ง (แท่งบาง 4 วัน)", msg)
+        self.assertIn("VP (1/5 วันครบแท่ง, แท่งบาง 4 วัน): n/a", msg)
 
     def test_zero_valid_days_with_twenty_thin_days_is_explained_clearly(self):
         msg = _playbook(volume_profile={"poc": 995, "vah": 1003, "val": 994, "valid_days": 0, "warmup_days": 20})
         self.assertNotIn("0/20 วัน", msg)
-        self.assertIn("VP 0/5 วันครบแท่ง (แท่งบาง 20 วัน)", msg)
+        self.assertIn("VP (0/5 วันครบแท่ง, แท่งบาง 20 วัน): n/a", msg)
 
     def test_missing_late_session_does_not_print_zeros(self):
         msg = _playbook()
         self.assertNotIn("+0.0 จุด", msg)
-        self.assertIn("ท้ายตลาด", msg.split("ขาดข้อมูล:")[1])
+        self.assertIn("ท้ายตลาด n/a", msg)
 
-    def test_missing_rv_is_listed_once_under_pending(self):
+    def test_missing_rv_is_shown_as_na(self):
         msg = _playbook()
-        self.assertIn("RV 0/10", msg)
-        self.assertEqual(msg.count("⚠️ ขาดข้อมูล:"), 1)
+        self.assertIn("(RV n/a)", msg)
 
     def test_a_healthy_profile_is_published(self):
         msg = _playbook(volume_profile={"poc": 995, "vah": 1003, "val": 994, "valid_days": 12,
@@ -158,12 +156,13 @@ class TestPlanIsFalsifiable(unittest.TestCase):
 
 
 class TestCompactLayout(unittest.TestCase):
-    """Compact mobile-friendly layout without divider bars."""
+    """Compact mobile-friendly dual-series layout with short dash dividers."""
 
-    def test_message_stays_compact_and_has_no_divider_lines(self):
+    def test_message_stays_compact_and_uses_short_divider(self):
         msg = _playbook()
         self.assertLessEqual(len(msg), 1200)
         self.assertNotIn("━━━", msg)
+        self.assertIn("------------------------", msg)
 
     def test_greeks_and_footprint_live_in_the_dashboard_not_telegram(self):
         msg = _playbook()
@@ -283,6 +282,81 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
         self.assertIn("Opt C/P wall 1000 · MP 1000", msg)
         self.assertNotIn("ต้านออปชัน 1000", msg)
         self.assertNotIn("รับออปชัน 1000", msg)
+
+    def test_dual_series_missing_next_metrics_render_na_and_never_copy_current(self):
+        msg = _playbook(
+            trade_date="2026-12-28",
+            front_series="S50Z26",
+            front_dte=1,
+            front_expiry="29 ธ.ค.",
+            next_series_info={
+                "series": "S50H27",
+                "settlement": 991.5,
+                "spread": -7.2,
+                "oi": 415192,
+                "oi_pct": 67.3,
+                "dte": 92,
+                "expiry": "30 มี.ค.",
+            },
+        )
+        parts = msg.split("------------------------")
+        # Leading divider, current block, next block, flow/rollover footer, dashboard link
+        self.assertEqual(len(parts), 5)
+        current_block, next_block, footer_block = parts[1], parts[2], parts[3]
+        self.assertIn("📌 <b>S50Z26</b>", current_block)
+        self.assertIn("📌 <b>S50H27</b> 991.5", next_block)
+        self.assertIn("กรอบ n/a · โหมด: ยังไม่ทราบโซน (n/a)", next_block)
+        self.assertIn("🟢 Long   n/a | SL n/a | TP n/a | RR n/a", next_block)
+        self.assertIn("🔴 Short  n/a | SL n/a | TP n/a | RR n/a", next_block)
+        self.assertIn("⛔ งดเทรด ถ้า: n/a", next_block)
+        self.assertIn("🛑 เลิกสวน ถ้า: n/a | ยังไม่ทราบ GFlip", next_block)
+        self.assertIn("รับ/ต้าน n/a / n/a · GFlip n/a · Opt n/a · IV n/a (RV n/a)", next_block)
+        self.assertIn("VP n/a · ท้ายตลาด n/a", next_block)
+        self.assertIn("สเปรด -7.2 (67% OI)", footer_block)
+        # Must never leak current series numbers into next block
+        self.assertNotIn("GFlip 1016.3", next_block)
+        self.assertNotIn("IV 14.6%", next_block)
+        self.assertNotIn("Opt C 1100", next_block)
+
+    def test_dual_series_with_real_next_metrics_renders_independent_blocks(self):
+        msg = _playbook(
+            trade_date="2026-12-28",
+            front_series="S50Z26",
+            front_dte=1,
+            front_expiry="29 ธ.ค.",
+            next_series_info={
+                "series": "S50H27",
+                "settlement": 991.5,
+                "spread": -7.2,
+                "oi": 415192,
+                "oi_pct": 67.3,
+                "dte": 92,
+                "expiry": "30 มี.ค.",
+                "atm_iv": 0.125,
+                "expected_move_1d": 7.8,
+                "upper_1sd": 999.3,
+                "lower_1sd": 983.7,
+                "call_wall": 1050.0,
+                "put_wall": 925.0,
+                "max_pain": 975.0,
+                "gamma_flip_val": 985.0,
+                "is_positive_gamma": True,
+                "tactical_levels": {"sup_1": 975, "sup_2": 950, "res_1": 1000, "res_2": 1025},
+            },
+        )
+        parts = msg.split("------------------------")
+        self.assertEqual(len(parts), 5)
+        next_block, footer_block = parts[2], parts[3]
+        self.assertIn("กรอบ 983.7–999.3 (±7.8) · โหมด: แกว่งในกรอบ (ยืน &gt;985.0)", next_block)
+        self.assertIn("รับ/ต้าน 975,950 / 1000,1025 · GFlip 985.0 · Opt C 1050 / P 925 · MP 975 · IV 12.5% (RV n/a)", next_block)
+        self.assertIn("VP n/a · ท้ายตลาด n/a", next_block)
+        self.assertIn("สเปรด -7.2 (67% OI) · เช็ก rollover/basis ก่อนเทียบราคา", footer_block)
+        self.assertEqual(msg.count("⛔ งดเทรด ถ้า:"), 2)
+        self.assertEqual(msg.count("🛑 เลิกสวน ถ้า:"), 2)
+
+    def test_compute_series_options_metrics_handles_empty_df(self):
+        import pandas as pd
+        self.assertIsNone(pmr._compute_series_options_metrics(pd.DataFrame(), 995.0, 0.25, 0.01))
 
 
 if __name__ == "__main__":

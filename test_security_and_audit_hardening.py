@@ -118,8 +118,8 @@ class TestSecurityAndAuditHardening(unittest.TestCase):
         self.assertIn("SL &lt;972", msg)
         # long targets filtered above long_entry_hi=980 -> fallback 985
         self.assertIn("TP 985", msg)
-        # late_session None delta -> moved to pending, never crashes formatting
-        self.assertIn("ท้ายตลาด", msg.split("ขาดข้อมูล:")[1])
+        # late_session None delta -> rendered explicitly as n/a, never crashes formatting
+        self.assertIn("ท้ายตลาด n/a", msg)
 
     def test_dashboard_validates_trade_date_and_matches_iv_rv_dates(self):
         res_df = pd.DataFrame([{
