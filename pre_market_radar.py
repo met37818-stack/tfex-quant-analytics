@@ -2097,11 +2097,21 @@ def _net_rr(
     return f"1:{net_reward / net_risk:.1f}"
 
 
-def _format_opt_wall_summary(call_wall: float, put_wall: float, max_pain: float) -> str:
+SERIES_DIVIDER = "------------------------"
+
+
+def _format_opt_wall_summary(
+    call_wall: Optional[float],
+    put_wall: Optional[float],
+    max_pain: Optional[float],
+) -> str:
     """Format options walls concisely without repeating identical strikes."""
+    if call_wall is None or put_wall is None:
+        return f"MP {max_pain:.0f}" if max_pain is not None else "n/a"
+    mp_str = f"{max_pain:.0f}" if max_pain is not None else "n/a"
     if round(call_wall) == round(put_wall):
-        return f"C/P wall {call_wall:.0f} · MP {max_pain:.0f}"
-    return f"C {call_wall:.0f} / P {put_wall:.0f} · MP {max_pain:.0f}"
+        return f"C/P wall {call_wall:.0f} · MP {mp_str}"
+    return f"C {call_wall:.0f} / P {put_wall:.0f} · MP {mp_str}"
 
 
 def _sort_quarterly_series_by_expiry(series_list: List[str], ref_date: datetime.date) -> List[str]:
@@ -2114,6 +2124,151 @@ def _sort_quarterly_series_by_expiry(series_list: List[str], ref_date: datetime.
     pool = active if active else paired
     pool.sort(key=lambda item: (item[0], item[1]))
     return [s for _, s in pool]
+
+
+def _compute_series_options_metrics(
+    opts_df: pd.DataFrame,
+    ref_price: float,
+    T_years: float,
+    r_rf: float,
+) -> Optional[Dict[str, Any]]:
+    """
+    Compute ATM IV, 1-day expected move, structural walls, Max Pain, GEX profile,
+    Gamma Flip, gamma regime, and tactical levels for a single options chain.
+    Returns None when opts_df has no usable strikes.
+    """
+    if opts_df is None or opts_df.empty:
+        return None
+    strikes = sorted(opts_df["strike"].dropna().astype(float).unique())
+    if not strikes:
+        return None
+
+    atm_strike = min(strikes, key=lambda k: abs(k - ref_price))
+    atm_records = opts_df[(opts_df["strike"] == atm_strike) & (opts_df["iv"].notnull())]
+    if not atm_records.empty:
+        atm_iv = float(atm_records["iv"].mean())
+    else:
+        valid_ivs = opts_df[opts_df["iv"].notnull()]["iv"]
+        atm_iv = float(valid_ivs.mean()) if not valid_ivs.empty else None
+
+    if atm_iv is not None and atm_iv > 0:
+        expected_move_1d = ref_price * (atm_iv / math.sqrt(252.0))
+        upper_1sd = ref_price + expected_move_1d
+        lower_1sd = ref_price - expected_move_1d
+    else:
+        expected_move_1d = None
+        upper_1sd = None
+        lower_1sd = None
+
+    call_wall, put_wall, max_pain, oi_df = compute_structural_walls_and_max_pain(opts_df)
+
+    gex_records = []
+    skipped_gex_strikes = 0
+    opt_types = opts_df["option_type"].astype(str).str.strip().str.upper()
+    for k in strikes:
+        c_item = opts_df[(opts_df["strike"] == k) & (opt_types == "C")]
+        p_item = opts_df[(opts_df["strike"] == k) & (opt_types == "P")]
+
+        c_oi = _safe_int(c_item["oi"].values[0]) if len(c_item) else 0
+        p_oi = _safe_int(p_item["oi"].values[0]) if len(p_item) else 0
+
+        c_iv = c_item["iv"].values[0] if len(c_item) else None
+        p_iv = p_item["iv"].values[0] if len(p_item) else None
+
+        valid_k_ivs = [x for x in [c_iv, p_iv] if x is not None and not np.isnan(x)]
+        if not valid_k_ivs:
+            skipped_gex_strikes += 1
+            gex_records.append({
+                "strike": k,
+                "call_oi": c_oi,
+                "put_oi": p_oi,
+                "iv": float("nan"),
+                "gamma": 0.0,
+                "call_gex_mb": 0.0,
+                "put_gex_mb": 0.0,
+                "net_gex_mb": 0.0,
+            })
+            continue
+        sigma_k = float(np.mean(valid_k_ivs))
+        greeks = calculate_black76_greeks(ref_price, k, T_years, r_rf, sigma_k, "C")
+        gamma_k = greeks["gamma"]
+        call_gex = gamma_k * c_oi * CONTRACT_MULTIPLIER / 1e6
+        put_gex = -gamma_k * p_oi * CONTRACT_MULTIPLIER / 1e6
+        net_gex = call_gex + put_gex
+        gex_records.append({
+            "strike": k,
+            "call_oi": c_oi,
+            "put_oi": p_oi,
+            "iv": sigma_k,
+            "gamma": gamma_k,
+            "call_gex_mb": call_gex,
+            "put_gex_mb": put_gex,
+            "net_gex_mb": net_gex,
+        })
+
+    res_df = pd.DataFrame(gex_records)
+    res_df["cum_gex"] = res_df["net_gex_mb"].cumsum()
+    res_df_gex = res_df[res_df["iv"].notnull()].copy()
+
+    gamma_flip_val = float("nan")
+    flip_available = False
+    if not res_df_gex.empty and T_years > 0:
+        s_grid = np.arange(ref_price - 75.0, ref_price + 75.0 + 0.5, 1.0)
+        net_gex_curve = []
+        disc = math.exp(-r_rf * T_years)
+        sqrt_T = math.sqrt(T_years)
+        for s_eval in s_grid:
+            total_gex_s = 0.0
+            for _, r_k in res_df_gex.iterrows():
+                k_val = r_k["strike"]
+                c_oi = r_k["call_oi"]
+                p_oi = r_k["put_oi"]
+                sig_k = r_k["iv"]
+                if sig_k <= 0 or s_eval <= 0 or k_val <= 0:
+                    continue
+                d1_s = (math.log(s_eval / k_val) + 0.5 * sig_k * sig_k * T_years) / (sig_k * sqrt_T)
+                pdf_s = norm.pdf(d1_s)
+                gamma_s = (disc * pdf_s) / (s_eval * sig_k * sqrt_T)
+                total_gex_s += gamma_s * (c_oi - p_oi) * CONTRACT_MULTIPLIER / 1e6
+            net_gex_curve.append((s_eval, total_gex_s))
+
+        flip_candidates = []
+        for i in range(len(net_gex_curve) - 1):
+            s1, g1 = net_gex_curve[i]
+            s2, g2 = net_gex_curve[i + 1]
+            if (g1 <= 0.0 and g2 >= 0.0) or (g1 >= 0.0 and g2 <= 0.0):
+                if abs(g2 - g1) > 1e-9:
+                    flip_candidates.append(float(s1 - g1 * (s2 - s1) / (g2 - g1)))
+                else:
+                    flip_candidates.append(float(s1))
+
+        if flip_candidates:
+            gamma_flip_val = float(min(flip_candidates, key=lambda x: abs(x - ref_price)))
+            flip_available = True
+
+    total_net_gex = float(res_df["net_gex_mb"].sum()) if not res_df.empty else 0.0
+    is_positive_gamma = (total_net_gex >= 0.0) if flip_available else None
+    tactical_levels = resolve_tactical_levels(res_df, ref_price, call_wall, put_wall)
+
+    return {
+        "strikes_count": len(strikes),
+        "skipped_gex_strikes": skipped_gex_strikes,
+        "atm_strike": atm_strike,
+        "atm_iv": atm_iv,
+        "expected_move_1d": expected_move_1d,
+        "upper_1sd": upper_1sd,
+        "lower_1sd": lower_1sd,
+        "call_wall": call_wall,
+        "put_wall": put_wall,
+        "max_pain": max_pain,
+        "oi_df": oi_df,
+        "res_df": res_df,
+        "gamma_flip_val": gamma_flip_val,
+        "flip_available": flip_available,
+        "is_positive_gamma": is_positive_gamma,
+        "total_net_gex": total_net_gex,
+        "tactical_levels": tactical_levels,
+    }
 
 
 def _has_low_rr(side: str, entry_lo: float, entry_hi: float, stop: float, targets: list[float]) -> bool:
@@ -2129,6 +2284,201 @@ def _has_low_rr(side: str, entry_lo: float, entry_hi: float, stop: float, target
             except ValueError:
                 pass
     return False
+
+
+def _render_series_block(
+    *,
+    role_label: str,
+    series_code: str,
+    date_time_str: str,
+    settlement: Optional[float],
+    dte: Optional[int],
+    expiry_str: str,
+    atm_iv: Optional[float],
+    expected_move_1d: Optional[float],
+    upper_1sd: Optional[float],
+    lower_1sd: Optional[float],
+    tactical_levels: Optional[dict],
+    max_pain: Optional[float],
+    call_wall: Optional[float],
+    put_wall: Optional[float],
+    gamma_flip_val: Optional[float],
+    is_positive_gamma: Optional[bool],
+    flow_regime: str = "",
+    f_cost: Optional[float] = None,
+    intraday_rv: Optional[dict] = None,
+    volume_profile: Optional[dict] = None,
+    late_session: Optional[dict] = None,
+    oi_note: Optional[str] = None,
+) -> List[str]:
+    """
+    Render one standardized mobile-friendly series block used identically for
+    both Current and Next series. Any missing field falls back explicitly to n/a.
+    """
+    code_esc = html.escape(str(series_code), quote=True)
+    sett_txt = f"{float(settlement):.1f}" if settlement is not None and math.isfinite(float(settlement)) else "n/a"
+
+    flip_missing = gamma_flip_val is None or not math.isfinite(float(gamma_flip_val))
+    gamma_mode = "unknown" if flip_missing else ("positive" if is_positive_gamma else "negative")
+
+    if expected_move_1d is not None and lower_1sd is not None and upper_1sd is not None:
+        range_str = f"กรอบ {lower_1sd:.1f}–{upper_1sd:.1f} (±{expected_move_1d:.1f})"
+    else:
+        range_str = "กรอบ n/a"
+
+    if gamma_mode == "positive":
+        mode_str = f"แกว่งในกรอบ (ยืน &gt;{gamma_flip_val:.1f})"
+        mode_change = f"ปิด &lt;{gamma_flip_val:.1f}"
+    elif gamma_mode == "negative":
+        mode_str = f"ตามเทรนด์ (ต่ำกว่า {gamma_flip_val:.1f})"
+        mode_change = f"ปิด &gt;{gamma_flip_val:.1f}"
+    else:
+        mode_str = "ยังไม่ทราบโซน (n/a)"
+        mode_change = "ยังไม่ทราบ GFlip"
+
+    has_levels = (
+        tactical_levels is not None
+        and all(tactical_levels.get(k) is not None for k in ("sup_1", "sup_2", "res_1", "res_2"))
+    )
+
+    if has_levels:
+        res_1 = float(tactical_levels["res_1"])
+        sup_1 = float(tactical_levels["sup_1"])
+        res_2 = float(tactical_levels["res_2"])
+        sup_2 = float(tactical_levels["sup_2"])
+
+        _l_lo = lower_1sd if lower_1sd is not None else sup_1
+        long_entry_lo, long_entry_hi = min(_l_lo, sup_1), max(_l_lo, sup_1)
+        _s_hi = upper_1sd if upper_1sd is not None else res_1 + 3.0
+        short_entry_lo, short_entry_hi = min(res_1, _s_hi), max(res_1, _s_hi)
+
+        if (
+            flow_regime.startswith("New Long Build-up")
+            and f_cost is not None
+            and math.isfinite(float(f_cost))
+            and float(f_cost) < long_entry_lo
+            and (long_entry_lo - float(f_cost)) <= 25.0
+        ):
+            sl_long = min(sup_2, float(f_cost))
+        else:
+            sl_long = sup_2
+        if sl_long >= long_entry_lo:
+            sl_long = long_entry_lo - 3.0
+        sl_short = max(short_entry_hi + 3.0, res_1 + 3.0)
+
+        long_targets = [res_1]
+        if max_pain is not None and abs(float(max_pain) - res_1) >= 1.0:
+            long_targets.append(float(max_pain))
+        long_targets = [t for t in long_targets if t > long_entry_hi]
+        if not long_targets:
+            long_targets = [long_entry_hi + 5.0]
+
+        short_targets = [sup_1]
+        if abs(sup_1 - long_entry_lo) >= 1.0:
+            short_targets.append(long_entry_lo)
+        short_targets = [t for t in short_targets if t < short_entry_lo]
+        if not short_targets:
+            short_targets = [short_entry_lo - 5.0]
+
+        def _format_leg(side: str, lo: float, hi: float, stop: float, targets: list, is_half: bool) -> str:
+            is_long = side == "long"
+            label = "🟢 Long  " if is_long else "🔴 Short "
+            sl_op = "&lt;" if is_long else "&gt;"
+            entry_ref = hi if is_long else lo
+            tp_text = " / ".join(f"{t:.0f}" for t in targets)
+            rr_parts = []
+            low_rr = False
+            for t in targets:
+                ratio_str = _net_rr(t, entry_ref, stop, side=side)
+                if ratio_str.startswith("1:"):
+                    try:
+                        if float(ratio_str.split(":", 1)[1]) < 1.0:
+                            low_rr = True
+                    except ValueError:
+                        pass
+                rr_parts.append(ratio_str)
+            rr_text = " / ".join(rr_parts)
+            flags = []
+            if is_half:
+                flags.append("ครึ่งไม้")
+            if low_rr:
+                flags.append("⚠️ ไม่คุ้มเสี่ยง")
+            flag_str = f" ({' · '.join(flags)})" if flags else ""
+            return f"  {label} {lo:.1f}–{hi:.1f} | SL {sl_op}{stop:.0f} | TP {tp_text} | RR {rr_text}{flag_str}"
+
+        is_half_fade = (gamma_mode == "negative")
+        long_leg = _format_leg("long", long_entry_lo, long_entry_hi, sl_long, long_targets, is_half=is_half_fade)
+        short_leg = _format_leg("short", short_entry_lo, short_entry_hi, sl_short, short_targets, is_half=is_half_fade)
+
+        if gamma_mode == "positive":
+            no_trade = f"เปิดกระโดด &gt;{res_1:.0f} หรือ &lt;{sup_1:.0f}"
+        elif gamma_mode == "negative":
+            no_trade = (
+                f"วิ่งแคบ &lt;{0.5 * expected_move_1d:.1f} จุด ในกรอบ {sup_1:.0f}–{res_1:.0f}"
+                if expected_move_1d is not None else f"แกว่งแคบในกรอบ {sup_1:.0f}–{res_1:.0f}"
+            )
+        else:
+            no_trade = "ไม่มีสัญญาณยืนยันที่รับ/ต้าน"
+        stop_fade = f"หลุด {sup_2:.0f}–{res_2:.0f}"
+        if oi_note:
+            stop_fade = f"{stop_fade} ({oi_note})"
+        sup_res_str = f"รับ/ต้าน {sup_1:.0f},{sup_2:.0f} / {res_1:.0f},{res_2:.0f}"
+    else:
+        long_leg = "  🟢 Long   n/a | SL n/a | TP n/a | RR n/a"
+        short_leg = "  🔴 Short  n/a | SL n/a | TP n/a | RR n/a"
+        no_trade = "n/a"
+        stop_fade = "n/a"
+        sup_res_str = "รับ/ต้าน n/a / n/a"
+
+    meta_str = f"DTE ~{dte}d · หมดอายุ {expiry_str}" if dte is not None else f"หมดอายุ {expiry_str}"
+    gflip_txt = f"{gamma_flip_val:.1f}" if not flip_missing else "n/a"
+    opt_summary = _format_opt_wall_summary(call_wall, put_wall, max_pain)
+    iv_txt = f"{atm_iv * 100:.1f}%" if (atm_iv is not None and atm_iv > 0) else "n/a"
+
+    rv_val = intraday_rv.get("rv_annualized") if intraday_rv else None
+    rv_bars = intraday_rv.get("bar_count", 0) if intraday_rv else 0
+    if rv_val is not None and rv_bars >= 10:
+        rv_txt = f"RV {rv_val * 100.0:.1f}%"
+    else:
+        rv_txt = "RV n/a"
+
+    if volume_profile:
+        valid_days = volume_profile.get("valid_days", 0)
+        warmup_days = volume_profile.get("warmup_days", valid_days)
+        poc, vah, val = volume_profile.get("poc"), volume_profile.get("vah"), volume_profile.get("val")
+        if poc is None or vah is None or val is None or valid_days < VOLUME_PROFILE_MIN_DAYS:
+            if warmup_days > valid_days:
+                vp_txt = f"VP ({valid_days}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง, แท่งบาง {warmup_days} วัน): n/a"
+            else:
+                vp_txt = f"VP ({valid_days}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง): n/a"
+        else:
+            vp_txt = f"VP ({valid_days}d): POC {poc:.0f} ({val:.0f}–{vah:.0f})"
+    else:
+        vp_txt = "VP n/a"
+
+    if late_session:
+        _lf = late_session.get("late_fut_delta")
+        _bc = late_session.get("late_basis_close")
+        _bd = late_session.get("late_basis_delta")
+        if late_session.get("has_data", True) and _lf is not None and _bc is not None and _bd is not None:
+            late_txt = f"ท้ายตลาด {_lf:+.1f} จุด (basis {_bc:+.2f}, Δ{_bd:+.2f})"
+        else:
+            late_txt = "ท้ายตลาด n/a"
+    else:
+        late_txt = "ท้ายตลาด n/a"
+
+    return [
+        f"📌 <b>{code_esc}</b> {sett_txt} · {date_time_str}",
+        f"{range_str} · โหมด: {mode_str}",
+        "",
+        f"▸ {role_label}: <b>{code_esc}</b> ({meta_str})",
+        long_leg,
+        short_leg,
+        f"  ⛔ งดเทรด ถ้า: {no_trade}",
+        f"  🛑 เลิกสวน ถ้า: {stop_fade} | {mode_change}",
+        f"  {sup_res_str} · GFlip {gflip_txt} · Opt {opt_summary} · IV {iv_txt} ({rv_txt})",
+        f"  {vp_txt} · {late_txt}",
+    ]
 
 
 def generate_thai_trading_playbook(
@@ -2168,15 +2518,11 @@ def generate_thai_trading_playbook(
     front_expiry: Optional[str] = None,
 ) -> str:
     """
-    Renders the compact, mobile-friendly Thai trading playbook for Telegram.
+    Renders the dual-series Thai trading playbook for Telegram using one shared
+    block layout separated by mobile-friendly divider lines.
     """
-    res_1 = tactical_levels["res_1"]
-    sup_1 = tactical_levels["sup_1"]
-    res_2 = tactical_levels["res_2"]
-    sup_2 = tactical_levels["sup_2"]
     f_cost = foreign_footprint.get("cost_basis", futures_ref) if foreign_footprint else futures_ref
 
-    # Resolve trade_date as date for expiry/DTE fallback calculations
     try:
         trade_date_dt = datetime.datetime.strptime(str(trade_date)[:10], "%Y-%m-%d").date()
     except (TypeError, ValueError):
@@ -2200,24 +2546,7 @@ def generate_thai_trading_playbook(
             str(exp_val) if exp_val else "n/a",
         )
 
-    f_dte, f_exp_str = _resolve_series_meta(front_series, front_dte, front_expiry)
-
-    # ---------------------------------------------------------------- ready/pending
-    pending = []
-
-    flip_missing = gamma_flip_val is None or not math.isfinite(float(gamma_flip_val))
-    gamma_mode = "unknown" if flip_missing else ("positive" if is_positive_gamma else "negative")
-
-    if atm_iv is not None and atm_iv > 0:
-        iv_num_text = f"{atm_iv * 100:.1f}%"
-    else:
-        iv_num_text = "n/a"
-        pending.append("IV")
-
-    if gamma_mode == "unknown":
-        pending.append("GFlip")
-
-    # ---------------------------------------------------------------- flow regime
+    # Flow / OI context
     if flow_regime.startswith("New Long") or flow_regime.startswith("New Short"):
         flow_kind = "trend"
     elif flow_regime.startswith("Short Covering") or flow_regime.startswith("Long Liquidation"):
@@ -2229,193 +2558,94 @@ def generate_thai_trading_playbook(
     oi_share = (abs(delta_oi) / oi_base * 100.0) if oi_base else None
     oi_threshold_pct = FLOW_NEUTRAL_OI_PCT * 100.0
     oi_confirmed = oi_share is not None and oi_share >= oi_threshold_pct
+    front_oi_note = (
+        f"OI เปลี่ยน {oi_share:.3f}%"
+        if (oi_base and oi_share is not None and not oi_confirmed and flow_kind == "neutral")
+        else None
+    )
 
-    # ---------------------------------------------------------------- plan skeleton
-    _l_lo = lower_1sd if lower_1sd is not None else sup_1
-    long_entry_lo, long_entry_hi = min(_l_lo, sup_1), max(_l_lo, sup_1)
-    _s_hi = upper_1sd if upper_1sd is not None else res_1 + 3.0
-    short_entry_lo, short_entry_hi = min(res_1, _s_hi), max(res_1, _s_hi)
-    if (
-        flow_regime.startswith("New Long Build-up")
-        and f_cost is not None
-        and math.isfinite(float(f_cost))
-        and float(f_cost) < long_entry_lo
-        and (long_entry_lo - float(f_cost)) <= 25.0
-    ):
-        sl_long = min(float(sup_2), float(f_cost))
-    else:
-        sl_long = float(sup_2)
-    if sl_long >= long_entry_lo:
-        sl_long = long_entry_lo - 3.0
-    sl_short = max(short_entry_hi + 3.0, float(res_1) + 3.0)
-
-    long_targets = [float(res_1)]
-    if abs(max_pain - res_1) >= 1.0:
-        long_targets.append(float(max_pain))
-    long_targets = [t for t in long_targets if t > long_entry_hi]
-    if not long_targets:
-        long_targets = [long_entry_hi + 5.0]
-    short_targets = [float(sup_1)]
-    if abs(sup_1 - long_entry_lo) >= 1.0:
-        short_targets.append(float(long_entry_lo))
-    short_targets = [t for t in short_targets if t < short_entry_lo]
-    if not short_targets:
-        short_targets = [short_entry_lo - 5.0]
-
-    def _format_compact_leg(side: str, lo: float, hi: float, stop: float, targets: list, is_half: bool) -> str:
-        is_long = side == "long"
-        label = "🟢 Long  " if is_long else "🔴 Short "
-        sl_op = "&lt;" if is_long else "&gt;"
-        entry_ref = hi if is_long else lo
-        tp_text = " / ".join(f"{t:.0f}" for t in targets)
-        rr_parts = []
-        low_rr = False
-        for t in targets:
-            ratio_str = _net_rr(t, entry_ref, stop, side=side)
-            if ratio_str.startswith("1:"):
-                try:
-                    if float(ratio_str.split(":", 1)[1]) < 1.0:
-                        low_rr = True
-                except ValueError:
-                    pass
-            rr_parts.append(ratio_str)
-        rr_text = " / ".join(rr_parts)
-        flags = []
-        if is_half:
-            flags.append("ครึ่งไม้")
-        if low_rr:
-            flags.append("⚠️ ไม่คุ้มเสี่ยง")
-        flag_str = f" ({' · '.join(flags)})" if flags else ""
-        return f"  {label} {lo:.1f}–{hi:.1f} | SL {sl_op}{stop:.0f} | TP {tp_text} | RR {rr_text}{flag_str}"
-
-    is_half_fade = (gamma_mode == "negative")
-    long_leg = _format_compact_leg("long", long_entry_lo, long_entry_hi, sl_long, long_targets, is_half=is_half_fade)
-    short_leg = _format_compact_leg("short", short_entry_lo, short_entry_hi, sl_short, short_targets, is_half=is_half_fade)
-
-    # ---------------------------------------------------------------- thin sections
-    rv_context = None
-    if intraday_rv:
-        bar_count = intraday_rv.get("bar_count", 0)
-        rv_ann = intraday_rv.get("rv_annualized")
-        if rv_ann is None or bar_count < 10:
-            pending.append(f"RV {bar_count}/10")
-        else:
-            rv_context = f"RV {rv_ann * 100.0:.1f}%"
-
-    profile_context = None
-    if volume_profile:
-        valid_days = volume_profile.get("valid_days", 0)
-        warmup_days = volume_profile.get("warmup_days", valid_days)
-        poc, vah, val = volume_profile.get("poc"), volume_profile.get("vah"), volume_profile.get("val")
-        if poc is None or vah is None or val is None or valid_days < VOLUME_PROFILE_MIN_DAYS:
-            if warmup_days > valid_days:
-                pending.append(f"VP {valid_days}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง (แท่งบาง {warmup_days} วัน)")
-            else:
-                pending.append(f"VP {valid_days}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง")
-        else:
-            profile_context = f"VP ({valid_days}d): POC {poc:.0f} ({val:.0f}–{vah:.0f})"
-
-    late_context = None
-    if late_session:
-        _lf = late_session.get("late_fut_delta")
-        _bc = late_session.get("late_basis_close")
-        _bd = late_session.get("late_basis_delta")
-        if not late_session.get("has_data", True) or _lf is None or _bc is None or _bd is None:
-            pending.append("ท้ายตลาด")
-        else:
-            late_context = f"ท้ายตลาด {_lf:+.1f} จุด (basis {_bc:+.2f}, Δ{_bd:+.2f})"
-
-    # ---------------------------------------------------------------- Header & Mode
-    ns = next_series_info.get("series", "") if next_series_info else ""
-    n_sett = next_series_info.get("settlement") if next_series_info else None
-    n_spread = next_series_info.get("spread") if next_series_info else None
-    n_oi_pct = next_series_info.get("oi_pct") if next_series_info else None
-    n_dte_raw = next_series_info.get("dte") if next_series_info else None
-    n_exp_raw = next_series_info.get("expiry") if next_series_info else None
-
-    f_code_esc = html.escape(str(front_series), quote=True)
     date_time_str = f"{html.escape(_short_thai_date(trade_date), quote=True)} {html.escape(str(as_of_time_bkk), quote=True)}"
-    if ns and n_sett is not None:
-        header = f"📌 <b>{f_code_esc}</b> {futures_ref:.1f} | <b>{html.escape(str(ns), quote=True)}</b> {n_sett:.1f} · {date_time_str}"
-    else:
-        header = f"📌 <b>{f_code_esc}</b> {futures_ref:.1f} · {date_time_str}"
+    f_dte, f_exp_str = _resolve_series_meta(front_series, front_dte, front_expiry)
 
-    if expected_move_1d is not None and lower_1sd is not None and upper_1sd is not None:
-        range_str = f"กรอบ {lower_1sd:.1f}–{upper_1sd:.1f} (±{expected_move_1d:.1f})"
-    else:
-        range_str = "กรอบ n/a"
+    lines = [SERIES_DIVIDER]
+    lines.extend(_render_series_block(
+        role_label="ปัจจุบัน",
+        series_code=front_series,
+        date_time_str=date_time_str,
+        settlement=futures_ref,
+        dte=f_dte,
+        expiry_str=f_exp_str,
+        atm_iv=atm_iv,
+        expected_move_1d=expected_move_1d,
+        upper_1sd=upper_1sd,
+        lower_1sd=lower_1sd,
+        tactical_levels=tactical_levels,
+        max_pain=max_pain,
+        call_wall=call_wall,
+        put_wall=put_wall,
+        gamma_flip_val=gamma_flip_val,
+        is_positive_gamma=is_positive_gamma,
+        flow_regime=flow_regime,
+        f_cost=f_cost,
+        intraday_rv=intraday_rv,
+        volume_profile=volume_profile,
+        late_session=late_session,
+        oi_note=front_oi_note,
+    ))
 
-    if gamma_mode == "positive":
-        mode_str = f"แกว่งในกรอบ (ยืน &gt;{gamma_flip_val:.1f})"
-        no_trade = f"เปิดกระโดด &gt;{res_1:.0f} หรือ &lt;{sup_1:.0f}"
-        stop_fade = f"หลุด {sup_2:.0f}–{res_2:.0f}"
-        mode_change = f"ปิด &lt;{gamma_flip_val:.1f}"
-    elif gamma_mode == "negative":
-        mode_str = f"ตามเทรนด์ (ต่ำกว่า {gamma_flip_val:.1f})"
-        no_trade = (
-            f"วิ่งแคบ &lt;{0.5 * expected_move_1d:.1f} จุด ในกรอบ {sup_1:.0f}–{res_1:.0f}"
-            if expected_move_1d is not None else f"แกว่งแคบในกรอบ {sup_1:.0f}–{res_1:.0f}"
-        )
-        stop_fade = f"หลุด {sup_2:.0f}–{res_2:.0f}"
-        mode_change = f"ปิด &gt;{gamma_flip_val:.1f}"
-    else:
-        mode_str = "ยังไม่ทราบโซน"
-        no_trade = "ไม่มีสัญญาณยืนยันที่รับ/ต้าน"
-        stop_fade = f"หลุด {sup_2:.0f}–{res_2:.0f}"
-        mode_change = "ยังไม่ทราบ GFlip"
-
-    if oi_base and oi_share is not None and not oi_confirmed and flow_kind == "neutral":
-        stop_fade = f"{stop_fade} (OI เปลี่ยน {oi_share:.3f}%)"
-
-    f_meta_str = f"DTE ~{f_dte}d · หมดอายุ {f_exp_str}" if f_dte is not None else f"หมดอายุ {f_exp_str}"
-    gflip_txt = f"{gamma_flip_val:.1f}" if not flip_missing else "n/a"
-    opt_summary = _format_opt_wall_summary(call_wall, put_wall, max_pain)
-    iv_part = f"IV {iv_num_text}" + (f" ({rv_context})" if rv_context else "")
-
-    lines = [
-        header,
-        f"{range_str} · โหมด: {mode_str}",
-        "",
-        f"▸ ปัจจุบัน: <b>{f_code_esc}</b> ({f_meta_str})",
-        long_leg,
-        short_leg,
-        f"  ⛔ งดเทรด ถ้า: {no_trade}",
-        f"  🛑 เลิกสวน ถ้า: {stop_fade} | {mode_change}",
-        f"  รับ/ต้าน {sup_1:.0f},{sup_2:.0f} / {res_1:.0f},{res_2:.0f} · GFlip {gflip_txt} · Opt {opt_summary} · {iv_part}",
-    ]
-
-    if profile_context or late_context:
-        extras = [x for x in (profile_context, late_context) if x]
-        lines.append(f"  {' · '.join(extras)}")
-
-    # ---------------------------------------------------------------- Next series & Flow
+    # Next series block (strictly from next_series_info, never copying front_series values)
     oi_sign = "+" if delta_oi > 0 else ("-" if delta_oi < 0 else "")
     oi_chg_str = f"{oi_sign}{oi_share:.2f}%" if oi_share is not None else "n/a"
     oi_total_str = f"{total_oi:,}" if total_oi is not None else "n/a"
+    flow_line = f"  Flow: ต่างชาติ {foreign_net:+,} · กองทุน {inst_net:+,} · รายย่อย {local_net:+,} · OI {oi_total_str} ({oi_chg_str})"
 
+    ns = next_series_info.get("series", "") if next_series_info else ""
+    n_sett = next_series_info.get("settlement") if next_series_info else None
     if ns and n_sett is not None:
-        n_dte, n_exp_str = _resolve_series_meta(ns, n_dte_raw, n_exp_raw)
-        n_meta_str = f"DTE ~{n_dte}d · หมดอายุ {n_exp_str}" if n_dte is not None else f"หมดอายุ {n_exp_str}"
+        n_spread = next_series_info.get("spread")
+        n_oi_pct = next_series_info.get("oi_pct")
+        n_dte, n_exp_str = _resolve_series_meta(ns, next_series_info.get("dte"), next_series_info.get("expiry"))
+        lines.append(SERIES_DIVIDER)
+        lines.extend(_render_series_block(
+            role_label="ถัดไป",
+            series_code=ns,
+            date_time_str=date_time_str,
+            settlement=n_sett,
+            dte=n_dte,
+            expiry_str=n_exp_str,
+            atm_iv=next_series_info.get("atm_iv"),
+            expected_move_1d=next_series_info.get("expected_move_1d"),
+            upper_1sd=next_series_info.get("upper_1sd"),
+            lower_1sd=next_series_info.get("lower_1sd"),
+            tactical_levels=next_series_info.get("tactical_levels"),
+            max_pain=next_series_info.get("max_pain"),
+            call_wall=next_series_info.get("call_wall"),
+            put_wall=next_series_info.get("put_wall"),
+            gamma_flip_val=next_series_info.get("gamma_flip_val"),
+            is_positive_gamma=next_series_info.get("is_positive_gamma"),
+            flow_regime="",
+            f_cost=None,
+            intraday_rv=next_series_info.get("intraday_rv"),
+            volume_profile=next_series_info.get("volume_profile"),
+            late_session=next_series_info.get("late_session"),
+            oi_note=None,
+        ))
         spread_pts_str = f"{n_spread:+.1f}" if n_spread is not None else "n/a"
         oi_share_str = f"{n_oi_pct:.0f}% OI" if n_oi_pct is not None else "n/a OI"
         lines.extend([
-            "",
-            f"▸ ถัดไป: <b>{html.escape(str(ns), quote=True)}</b> ({n_meta_str})",
+            SERIES_DIVIDER,
             f"  สเปรด {spread_pts_str} ({oi_share_str}) · เช็ก rollover/basis ก่อนเทียบราคา",
-            f"  Flow: ต่างชาติ {foreign_net:+,} · กองทุน {inst_net:+,} · รายย่อย {local_net:+,} · OI {oi_total_str} ({oi_chg_str})",
+            flow_line,
         ])
     else:
-        lines.extend([
-            "",
-            f"  Flow: ต่างชาติ {foreign_net:+,} · กองทุน {inst_net:+,} · รายย่อย {local_net:+,} · OI {oi_total_str} ({oi_chg_str})",
-        ])
-
-    if pending:
-        lines.extend(["", f"⚠️ ขาดข้อมูล: {' · '.join(pending)}"])
+        lines.extend([SERIES_DIVIDER, flow_line])
 
     _raw_dash_url = os.environ.get("DASHBOARD_URL", "").strip()
     _dash_url = _raw_dash_url if _raw_dash_url.startswith("https://") else "https://met37818-stack.github.io/tfex-quant-analytics/"
-    lines.append(f'<a href="{html.escape(_dash_url, quote=True)}">ดูกราฟ Dashboard</a>')
+    lines.extend([
+        SERIES_DIVIDER,
+        f'<a href="{html.escape(_dash_url, quote=True)}">ดูกราฟ Dashboard</a>',
+    ])
 
     msg = "\n".join(lines)
     if len(msg) > TELEGRAM_LIMIT:
@@ -3814,6 +4044,35 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     print(f"[QUANT] Max Pain          : {max_pain:.0f}")
     print(f"[QUANT] Gamma Flip        : {gamma_flip_val:.1f} | Regime: {gamma_zone_title}")
     print(f"[QUANT] Total Net GEX     : {total_net_gex:+.3f} MB/pt")
+
+    # 6.2 Compute Next-Series Options Metrics (from real next_opts only; never copy front_series)
+    if next_series_info is not None and not next_opts.empty:
+        _next_metrics = _compute_series_options_metrics(next_opts, next_ref, T_next, r_rf_next)
+        if _next_metrics is not None:
+            next_series_info.update({
+                "atm_iv": _next_metrics["atm_iv"],
+                "expected_move_1d": _next_metrics["expected_move_1d"],
+                "upper_1sd": _next_metrics["upper_1sd"],
+                "lower_1sd": _next_metrics["lower_1sd"],
+                "call_wall": _next_metrics["call_wall"],
+                "put_wall": _next_metrics["put_wall"],
+                "max_pain": _next_metrics["max_pain"],
+                "gamma_flip_val": _next_metrics["gamma_flip_val"],
+                "is_positive_gamma": _next_metrics["is_positive_gamma"],
+                "total_net_gex": _next_metrics["total_net_gex"],
+                "tactical_levels": _next_metrics["tactical_levels"],
+            })
+            _n_iv_disp = f"{_next_metrics['atm_iv']*100:.2f}%" if _next_metrics["atm_iv"] is not None else "n/a"
+            _n_gf_disp = f"{_next_metrics['gamma_flip_val']:.1f}" if _next_metrics["flip_available"] else "n/a"
+            print(
+                f"[QUANT-NEXT] {next_series}: ATM IV={_n_iv_disp}, GFlip={_n_gf_disp}, "
+                f"CallWall={_next_metrics['call_wall']:.0f}, PutWall={_next_metrics['put_wall']:.0f}, "
+                f"MaxPain={_next_metrics['max_pain']:.0f}"
+            )
+        else:
+            print(f"[QUANT-NEXT] {next_series}: [UNAVAILABLE] no usable options strikes")
+    elif next_series_info is not None:
+        print(f"[QUANT-NEXT] {next_series}: [UNAVAILABLE] empty options chain")
 
     # 7. Smart Money Flow Decomposition
     _, inv_rows = execute_turso_sql(
