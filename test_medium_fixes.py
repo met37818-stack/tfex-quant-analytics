@@ -13,8 +13,8 @@ from test_playbook_honesty import _playbook
 
 class TestMediumFixes(unittest.TestCase):
     def test_medium_7_playbook_enforces_4096_char_limit(self):
-        long_regime = "New Long " + ("X" * 4200)
-        msg = _playbook(flow_regime=long_regime)
+        long_series = "S50Z26-" + ("X" * 4200)
+        msg = _playbook(front_series=long_series)
         self.assertLessEqual(len(msg), pmr.TELEGRAM_LIMIT)
         self.assertIn(pmr.TRUNCATION_NOTICE, msg)
 
