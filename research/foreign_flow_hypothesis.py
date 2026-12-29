@@ -796,7 +796,19 @@ def print_report(results: Dict[str, Any], warnings: List[str], caveats: List[str
         print(f"  - {c}")
 
 
+def _configure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 (with replace fallback) for Windows cp874/cp1252 terminals."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Read-only Foreign Flow Hypothesis Testing (tfex-quant-analytics)")
     parser.add_argument("--sqlite", help="Path to local SQLite DB (opened strictly read-only)")
     parser.add_argument("--fixture", action="store_true", help="Run on deterministic synthetic fixture (dry-run)")
@@ -831,7 +843,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     results = run_hypothesis_suite(panel)
 
     if args.json:
-        print(json.dumps({"results": results, "warnings": warnings, "caveats": caveats}, indent=2, ensure_ascii=False))
+        payload = {"results": results, "warnings": warnings, "caveats": caveats}
+        try:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        except UnicodeEncodeError:
+            print(json.dumps(payload, indent=2, ensure_ascii=True))
     else:
         print_report(results, warnings, caveats)
     return 0
