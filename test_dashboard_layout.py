@@ -14,9 +14,9 @@ class TestDashboardLayout(unittest.TestCase):
     def _count_rendered_plotly_plots(html: str) -> int:
         scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL)
         return sum(
-            len(re.findall(r"Plotly\.newPlot\(", script))
+            len(re.findall(r'Plotly\.newPlot\(\s*"[0-9a-f-]{36}"', script))
             for script in scripts
-            if "window.PLOTLYENV" in script
+            if script.lstrip().startswith("window.PLOTLYENV=")
         )
 
     def setUp(self):
