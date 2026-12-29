@@ -412,6 +412,234 @@ class TestDashboardLayout(unittest.TestCase):
         self.assertIn("RV 1/2", html)
         self.assertIn("Next RV/VP/ท้ายตลาด n/a", html)
 
+    def test_chart3_normalizes_gex_units_to_kthb_across_front_and_next(self):
+        tiny_front = pd.DataFrame([
+            {
+                "strike": 990.0, "call_oi": 100, "put_oi": 200, "iv": 0.12, "gamma": 0.002,
+                "call_gex_mb": 0.0002, "put_gex_mb": -0.0006, "net_gex_mb": -0.0004, "cum_gex": -0.0004,
+            },
+            {
+                "strike": 1000.0, "call_oi": 300, "put_oi": 100, "iv": 0.11, "gamma": 0.003,
+                "call_gex_mb": 0.0008, "put_gex_mb": -0.0002, "net_gex_mb": 0.0006, "cum_gex": 0.0002,
+            },
+        ])
+        next_df = pd.DataFrame([
+            {
+                "strike": 980.0, "call_oi": 500, "put_oi": 1200, "iv": 0.13, "gamma": 0.002,
+                "call_gex_mb": 0.002, "put_gex_mb": -0.010, "net_gex_mb": -0.008, "cum_gex": -0.008,
+            },
+            {
+                "strike": 1000.0, "call_oi": 2000, "put_oi": 1000, "iv": 0.12, "gamma": 0.003,
+                "call_gex_mb": 0.015, "put_gex_mb": -0.003, "net_gex_mb": 0.012, "cum_gex": 0.004,
+            },
+        ])
+        html_path = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=998.7,
+            front_series="S50Z26",
+            next_series="S50H27",
+            res_df=tiny_front,
+            gamma_flip_cum=996.1,
+            call_wall=1000.0,
+            put_wall=1000.0,
+            max_pain=1000.0,
+            iv_df_front=self.iv_front,
+            iv_df_next=self.iv_next,
+            foreign_regime="Neutral",
+            next_ref=991.5,
+            next_series_info={"series": "S50H27", "settlement": 991.5, "spread": -7.2, "oi_pct": 67.3, "dte": 95, "expiry": "30 มี.ค."},
+            next_series_metrics={
+                "res_df": next_df, "gamma_flip_val": 992.0,
+                "call_wall": 1000.0, "put_wall": 980.0, "max_pain": 1000.0,
+            },
+            write_public_index=False,
+        )
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read().replace(r"\u002f", "/")
+
+        self.assertIn("Net GEX (kTHB/pt)", html)
+        self.assertNotIn("Net GEX (THB/pt)", html)
+        self.assertNotIn("(THB/pt)", html)
+
+    def test_chart3_side_by_side_flip_and_cp_wall_do_not_overlap(self):
+        import plotly.graph_objects as go
+
+        fig = go.Figure()
+        strikes = [950.0, 975.0, 1000.0, 1025.0, 1050.0]
+        vlines = [
+            {"x": 996.1, "color": "#FFD600", "text": "Flip: 996.1", "prefer": "bottom"},
+            {"x": 998.7, "color": "#00E5FF", "text": "F: 998.7", "prefer": "top"},
+            {"x": 1000.0, "color": "#69F0AE", "text": "Call Wall: 1000", "prefer": "top"},
+            {"x": 1000.0, "color": "#FF5252", "text": "Put Wall: 1000", "prefer": "bottom"},
+        ]
+        pmr._add_non_overlapping_vlines(fig, vlines, strikes, plot_width_px=420.0)
+        ys_by_text = {ann.text: round(float(ann.y), 3) for ann in fig.layout.annotations}
+        self.assertIn("Flip: 996.1", ys_by_text)
+        self.assertIn("C/P Wall: 1000", ys_by_text)
+        self.assertIn("F: 998.7", ys_by_text)
+        # All three nearby annotations must occupy distinct vertical tiers
+        self.assertEqual(len(set(ys_by_text.values())), len(ys_by_text))
+
+    def test_chart4_filters_illiquid_wing_and_labels_term_structure_mismatch(self):
+        iv_front_wing = pd.DataFrame([
+            {"strike": 950.0, "option_type": "P", "iv": 0.14, "oi": 500},
+            {"strike": 1000.0, "option_type": "P", "iv": 0.12, "oi": 800},
+            {"strike": 1000.0, "option_type": "C", "iv": 0.12, "oi": 900},
+            {"strike": 1050.0, "option_type": "C", "iv": 0.30, "oi": 200},
+            {"strike": 1100.0, "option_type": "C", "iv": 0.68, "oi": 2},    # illiquid wing >60% with OI < 10
+            {"strike": 1150.0, "option_type": "C", "iv": 1.25, "oi": 50},   # hard cap >100%
+        ])
+        iv_next_term = pd.DataFrame([
+            {"strike": 990.0, "option_type": "C", "iv": 0.135, "oi": 300},
+            {"strike": 1000.0, "option_type": "C", "iv": 0.142, "oi": 450},
+        ])
+        html_path = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=998.7,
+            front_series="S50Z26",
+            next_series="S50H27",
+            res_df=self.res_df,
+            gamma_flip_cum=996.1,
+            call_wall=1000.0,
+            put_wall=1000.0,
+            max_pain=1000.0,
+            iv_df_front=iv_front_wing,
+            iv_df_next=iv_next_term,
+            foreign_regime="Neutral",
+            next_ref=991.5,
+            write_public_index=False,
+        )
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        # Both outliers excluded and reported explicitly
+        self.assertIn("ตัดค่าผิดปกติ (Outlier) <code>2</code> จุด", html)
+        self.assertIn("wing &gt;<code>60%</code> ที่ OI&lt;10", html)
+        # Mismatched ATM strikes explicitly labeled + matched-strike @1000 comparison shown
+        self.assertIn("ATM คนละ Strike", html)
+        self.assertIn("@1000 <code>12.00%</code> vs @990 <code>13.50%</code>", html)
+        self.assertIn("เทียบ Strike เดียวกัน @1000", html)
+
+    def test_chart2_separates_partial_rv_and_chart1_deadband_rollover_note(self):
+        ff_near = {
+            "cum_foreign_net": 5000,
+            "cost_basis": 998.0,
+            "z_desc": "ปกติ",
+            "divergence_text": "สอดคล้องกับราคา (Confluent)",
+            "series_data": [
+                {"trade_date": "2099-12-30", "settlement_price": 997.5, "cost_basis": 997.2, "foreign_net": 800},
+                {"trade_date": "2099-12-31", "settlement_price": 998.8, "cost_basis": 998.0, "foreign_net": 1200},
+            ],
+        }
+        vts_partial = [
+            {"date": "2099-12-29", "atm_iv": 0.120, "rv_annualized": 0.100, "bar_count": 355},
+            {"date": "2099-12-30", "atm_iv": 0.125, "rv_annualized": 0.280, "bar_count": 180},
+            {"date": "2099-12-31", "atm_iv": 0.130, "rv_annualized": 0.105, "bar_count": 350},
+        ]
+        html_path = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=998.8,
+            front_series="S50Z26",
+            next_series="S50H27",
+            res_df=self.res_df,
+            gamma_flip_cum=996.1,
+            call_wall=1000.0,
+            put_wall=950.0,
+            max_pain=1000.0,
+            iv_df_front=self.iv_front,
+            iv_df_next=self.iv_next,
+            foreign_regime="Long Build-up",
+            foreign_footprint=ff_near,
+            vol_time_series=vts_partial,
+            next_series_info={"series": "S50H27", "settlement": 991.5, "spread": -7.3, "oi_pct": 65.0, "dte": 90, "expiry": "30 มี.ค."},
+            front_dte=4,
+            front_expiry="29 ธ.ค.",
+            write_public_index=False,
+        )
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        # Chart 1: |diff| = 0.8 < 2.0 -> Near Cost / Neutral + Rollover / Expiry note
+        self.assertIn("Near Cost / Neutral", html)
+        self.assertNotIn("สะท้อนฝั่ง Long ยังได้เปรียบ", html)
+        self.assertIn("หมายเหตุ Rollover / Expiry:", html)
+
+        # Chart 2: partial day separated, only 2/3 qualified RV days counted
+        html_norm = html.replace(r"\u003c", "<")
+        self.assertIn("Partial RV (<310 bars, excluded)", html_norm)
+        self.assertIn("<code>2/3</code> วัน", html)
+        self.assertIn("RV 2/3", html)
+        self.assertIn("แยก <code>1</code> วันออกจากเส้น RV หลัก", html)
+
+    def test_step3_dashboard_ux_subplots_dte_and_oi_share(self):
+        next_res_df = pd.DataFrame([
+            {
+                "strike": 980.0, "call_oi": 1000, "put_oi": 2000, "iv": 0.13, "gamma": 0.002,
+                "call_gex_mb": 0.5, "put_gex_mb": -1.0, "net_gex_mb": -0.5, "cum_gex": -0.5,
+            },
+            {
+                "strike": 1000.0, "call_oi": 3000, "put_oi": 2000, "iv": 0.12, "gamma": 0.003,
+                "call_gex_mb": 2.0, "put_gex_mb": -1.2, "net_gex_mb": 0.8, "cum_gex": 0.3,
+            },
+        ])
+        # front res_df total OI = 1200+5400+4100+3800+6500+900 = 21900
+        # next  res_df total OI = 1000+2000+3000+2000 = 8000 (total 29900 -> ~73.2% vs ~26.8%)
+        vts = [
+            {"date": "2099-12-28", "atm_iv": 0.130, "rv_annualized": 0.095, "bar_count": 355},
+            {"date": "2099-12-29", "atm_iv": 0.135, "rv_annualized": 0.250, "bar_count": 150},
+            {"date": "2099-12-30", "atm_iv": 0.140, "rv_annualized": 0.100, "bar_count": 340},
+        ]
+        html_path = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=998.8,
+            front_series="S50Z26",
+            next_series="S50H27",
+            res_df=self.res_df,
+            gamma_flip_cum=996.1,
+            call_wall=1000.0,
+            put_wall=950.0,
+            max_pain=1000.0,
+            iv_df_front=self.iv_front,
+            iv_df_next=self.iv_next,
+            foreign_regime="Long Build-up",
+            foreign_footprint=self.foreign_footprint,
+            vol_time_series=vts,
+            next_ref=991.5,
+            next_series_info={"series": "S50H27", "settlement": 991.5, "spread": -7.3, "oi_pct": 65.0, "dte": 90, "expiry": "30 มี.ค."},
+            next_series_metrics={
+                "res_df": next_res_df, "gamma_flip_val": 992.0,
+                "call_wall": 1000.0, "put_wall": 980.0, "max_pain": 1000.0,
+            },
+            front_dte=4,
+            front_expiry="29 ธ.ค.",
+            write_public_index=False,
+        )
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        # All 5 chart cards have DTE/Expiry subtitle row
+        self.assertEqual(len(re.findall(r'class="chart-dte-row"', html)), 5)
+        self.assertIn("S50Z26 · DTE ~4d · Exp 29 ธ.ค.", html)
+        self.assertIn("S50H27 · DTE ~90d · Exp 30 มี.ค.", html)
+
+        # Chart 1: 2-row subplot (lower Foreign Net subplot) + Research Note + expiry marker
+        self.assertIn("yaxis2", html)
+        self.assertIn("research/foreign_flow_hypothesis.py", html)
+        self.assertIn("S50Z26 Exp 29", html)
+
+        # Chart 2: IV - RV Spread lower subplot + RV Coverage & DTE BEFORE IV-RV Spread takeaway
+        self.assertIn("IV - RV Spread (vol pts)", html)
+        c2_cov_idx = html.index("RV Coverage &amp; DTE:")
+        c2_spread_idx = html.index("IV–RV Spread (2099-12-30):")
+        self.assertLess(c2_cov_idx, c2_spread_idx)
+        self.assertIn("<code>2/3</code> วัน", html)
+
+        # Chart 5: % OI share in panel subheaders and Takeaways
+        self.assertIn("OI Share 73.2%", html)
+        self.assertIn("OI Share 26.8%", html)
+        self.assertIn("สัดส่วน OI: <code>73.2%</code>", html)
+        self.assertIn("สัดส่วน OI: <code>26.8%</code>", html)
+
 
 if __name__ == "__main__":
     unittest.main()

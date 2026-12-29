@@ -1980,14 +1980,17 @@ def fetch_volatility_time_series(
     current_atm_iv: float,
     current_rv: float,
     is_valid_rv: bool,
-    lookback_days: int = 60
+    lookback_days: int = 60,
+    current_bar_count: Optional[int] = None,
 ) -> list[dict]:
     """
     Fetches historical ATM IV (from analytics_premarket_log) and valid Daily RV (bar_count >= 310 from daily_realized_vol).
     Merges with current session's data for the Volatility Regime Time-Series chart.
+    Preserves bar_count metadata so Chart 2 can separate partial (<310 bars) days from connected valid-RV lines.
     """
     iv_map = {}
     rv_map = {}
+    bar_count_map: Dict[str, Optional[int]] = {}
     try:
         sql_log = """
         SELECT trade_date, atm_iv 
@@ -2022,7 +2025,10 @@ def fetch_volatility_time_series(
                 try:
                     val = float(r[1])
                     if math.isfinite(val):
-                        rv_map[str(r[0])] = val
+                        dt_key = str(r[0])
+                        rv_map[dt_key] = val
+                        if len(r) >= 3 and r[2] is not None:
+                            bar_count_map[dt_key] = int(r[2])
                 except (TypeError, ValueError):
                     continue
     except Exception as e:
@@ -2033,6 +2039,18 @@ def fetch_volatility_time_series(
         iv_map[current_date] = float(current_atm_iv)
     if is_valid_rv and current_rv is not None:
         rv_map[current_date] = float(current_rv)
+        if current_bar_count is not None:
+            bar_count_map[current_date] = int(current_bar_count)
+    elif (not is_valid_rv) and current_rv is not None and current_bar_count is not None:
+        # Keep partial current-day RV strictly flagged by bar_count < 310 so Chart 2
+        # plots it separately as an unqualified marker instead of mixing it into the valid line.
+        try:
+            rv_val = float(current_rv)
+            if math.isfinite(rv_val):
+                rv_map[current_date] = rv_val
+                bar_count_map[current_date] = int(current_bar_count)
+        except (TypeError, ValueError):
+            pass
 
     all_dates = sorted(set(list(iv_map.keys()) + list(rv_map.keys())))
     vol_series = []
@@ -2041,7 +2059,8 @@ def fetch_volatility_time_series(
             "date": dt,
             "trade_date": dt,
             "atm_iv": iv_map.get(dt),
-            "rv_annualized": rv_map.get(dt)
+            "rv_annualized": rv_map.get(dt),
+            "bar_count": bar_count_map.get(dt),
         })
     return vol_series
 
@@ -2399,10 +2418,13 @@ def _render_series_block(
                 rr_parts.append(ratio_str)
             rr_text = " / ".join(rr_parts)
             flags = []
-            if is_half:
+            near_exp = (dte is not None and dte <= 5)
+            if near_exp:
+                flags.append("ใกล้หมดอายุ · ครึ่งไม้")
+            elif is_half:
                 flags.append("ครึ่งไม้")
             if low_rr:
-                flags.append("⚠️ ไม่คุ้มเสี่ยง")
+                flags.append("⚠️ ไม่คุ้มเสี่ยง · RR ต่ำกว่าเกณฑ์·หักค่าคอมไม่คุ้ม")
             flag_str = f" ({' · '.join(flags)})" if flags else ""
             return f"  {label} {lo:.1f}–{hi:.1f} | SL {sl_op}{stop:.0f} | TP {tp_text} | RR {rr_text}{flag_str}"
 
@@ -2474,8 +2496,8 @@ def _render_series_block(
         f"▸ {role_label}: <b>{code_esc}</b> ({meta_str})",
         long_leg,
         short_leg,
-        f"  ⛔ งดเทรด ถ้า: {no_trade}",
-        f"  🛑 เลิกสวน ถ้า: {stop_fade} | {mode_change}",
+        f"  ⛔ งดเทรด ถ้า: {no_trade} (กรองก่อนเข้า)",
+        f"  🛑 เลิกสวน ถ้า: {stop_fade} | {mode_change} (ผิดทาง/เปลี่ยนโหมด)",
         f"  {sup_res_str} · GFlip {gflip_txt} · Opt {opt_summary} · IV {iv_txt} ({rv_txt})",
         f"  {vp_txt} · {late_txt}",
     ]
@@ -2516,6 +2538,7 @@ def generate_thai_trading_playbook(
     next_series_info: dict = None,
     front_dte: Optional[float] = None,
     front_expiry: Optional[str] = None,
+    level_check_note: Optional[str] = None,
 ) -> str:
     """
     Renders the dual-series Thai trading playbook for Telegram using one shared
@@ -2564,10 +2587,12 @@ def generate_thai_trading_playbook(
         else None
     )
 
-    date_time_str = f"{html.escape(_short_thai_date(trade_date), quote=True)} {html.escape(str(as_of_time_bkk), quote=True)}"
+    eod_str = html.escape(_short_thai_date(trade_date), quote=True)
+    gen_str = html.escape(str(as_of_time_bkk), quote=True)
+    date_time_str = f"EOD {eod_str} (สร้าง {gen_str})"
     f_dte, f_exp_str = _resolve_series_meta(front_series, front_dte, front_expiry)
 
-    lines = [SERIES_DIVIDER]
+    lines: List[str] = []
     lines.extend(_render_series_block(
         role_label="ปัจจุบัน",
         series_code=front_series,
@@ -2598,6 +2623,25 @@ def generate_thai_trading_playbook(
     oi_chg_str = f"{oi_sign}{oi_share:.2f}%" if oi_share is not None else "n/a"
     oi_total_str = f"{total_oi:,}" if total_oi is not None else "n/a"
     flow_line = f"  Flow: ต่างชาติ {foreign_net:+,} · กองทุน {inst_net:+,} · รายย่อย {local_net:+,} · OI {oi_total_str} ({oi_chg_str})"
+
+    # Optional 1-line meaning-first level check (strictly real data / sample size; never synthetic fixture stats)
+    level_check_line: Optional[str] = None
+    if level_check_note:
+        level_check_line = f"  📊 {html.escape(str(level_check_note).strip(), quote=True)}"
+    elif foreign_footprint:
+        _hist_n = foreign_footprint.get("history_days")
+        _cb = foreign_footprint.get("cost_basis")
+        if _hist_n is not None and int(_hist_n) >= 20 and _cb is not None and math.isfinite(float(_cb)):
+            _diff = float(futures_ref) - float(_cb)
+            if abs(_diff) < 2.0:
+                _meaning = "Near Cost/Neutral · สมดุลระยะสั้น"
+            elif _diff > 0:
+                _meaning = "เหนือค่าเฉลี่ย · ฝั่ง Long ได้เปรียบ"
+            else:
+                _meaning = "ต่ำกว่าค่าเฉลี่ย · ระวังแรงกดดัน"
+            level_check_line = f"  📊 เช็กบริบทต่างชาติ (n={int(_hist_n)}d): ห่าง {_diff:+.1f} จุด ({_meaning})"
+        elif _hist_n is not None and 0 < int(_hist_n) < 20:
+            level_check_line = f"  📊 เช็กบริบทต่างชาติ: รอเก็บเพิ่ม (n={int(_hist_n)}/20d)"
 
     ns = next_series_info.get("series", "") if next_series_info else ""
     n_sett = next_series_info.get("settlement") if next_series_info else None
@@ -2632,13 +2676,19 @@ def generate_thai_trading_playbook(
         ))
         spread_pts_str = f"{n_spread:+.1f}" if n_spread is not None else "n/a"
         oi_share_str = f"{n_oi_pct:.0f}% OI" if n_oi_pct is not None else "n/a OI"
+        f_short = front_series[3:] if str(front_series).startswith("S50") and len(str(front_series)) == 6 else str(front_series)
+        n_short = ns[3:] if str(ns).startswith("S50") and len(str(ns)) == 6 else str(ns)
+        pair_tag = html.escape(f"{n_short}-{f_short}", quote=True)
         lines.extend([
             SERIES_DIVIDER,
-            f"  สเปรด {spread_pts_str} ({oi_share_str}) · เช็ก rollover/basis ก่อนเทียบราคา",
+            f"  [{pair_tag}] สเปรด {spread_pts_str} ({oi_share_str}) · เช็ก rollover/basis ก่อนเทียบราคา",
             flow_line,
         ])
     else:
         lines.extend([SERIES_DIVIDER, flow_line])
+
+    if level_check_line:
+        lines.append(level_check_line)
 
     _raw_dash_url = os.environ.get("DASHBOARD_URL", "").strip()
     _dash_url = _raw_dash_url if _raw_dash_url.startswith("https://") else "https://met37818-stack.github.io/tfex-quant-analytics/"
@@ -2783,6 +2833,8 @@ def _add_non_overlapping_vlines(
         ("bottom", 1, -0.22, "top"),
         ("top", 2, 1.24, "bottom"),
         ("bottom", 2, -0.33, "top"),
+        ("top", 3, 1.35, "bottom"),
+        ("bottom", 3, -0.44, "top"),
     ]
     occupied: Dict[Tuple[str, int], List[Tuple[float, float]]] = {
         (side, idx): [] for side, idx, _, _ in tier_specs
@@ -2807,8 +2859,8 @@ def _add_non_overlapping_vlines(
             continue
 
         x_norm = (x_val - x_min) / span
-        est_w = max(0.09, (len(text) * 6.8 + 18.0) / max(plot_width_px, 320.0))
-        pad = 0.015
+        est_w = max(0.10, (len(text) * 7.2 + 24.0) / max(plot_width_px, 320.0))
+        pad = 0.025
 
         if x_norm < 0.10:
             xanchor = "left"
@@ -2919,6 +2971,72 @@ def build_interactive_dashboard(
             plot_bgcolor="#182232",
         )
 
+    # Resolve front expiry date (ISO) and concise DTE/Expiry labels shared across Charts 1–5
+    _front_expiry_iso: Optional[str] = None
+    if front_dte is not None:
+        try:
+            _td_dt = datetime.date.fromisoformat(str(trade_date)[:10])
+            _front_expiry_iso = (_td_dt + datetime.timedelta(days=int(round(front_dte)))).isoformat()
+        except (TypeError, ValueError):
+            _front_expiry_iso = None
+
+    _n_dte_top = next_series_info.get("dte") if next_series_info else None
+    _n_exp_top = next_series_info.get("expiry") if next_series_info else None
+
+    def _dte_chip_html(series_lbl: str, dte_val: Any, exp_lbl: Any, is_next: bool = False) -> str:
+        parts = [f"{_esc_html(series_lbl)}"]
+        warn = False
+        if dte_val is not None:
+            d_int = int(round(float(dte_val)))
+            parts.append(f"DTE ~{d_int}d")
+            if (not is_next) and d_int <= 5:
+                warn = True
+        if exp_lbl:
+            parts.append(f"Exp {_esc_html(exp_lbl)}")
+        cls = "dte-chip dte-chip-warn" if warn else ("dte-chip dte-chip-next" if is_next else "dte-chip")
+        return f'<span class="{cls}">{" · ".join(parts)}</span>'
+
+    def _add_expiry_marker(fig: go.Figure, dates_list: List[Any], expiry_iso: Optional[str], label_txt: str) -> None:
+        if not expiry_iso or not dates_list:
+            return
+        norm_dates = [str(d)[:10] for d in dates_list if d is not None]
+        if not norm_dates:
+            return
+        try:
+            exp_dt = datetime.date.fromisoformat(expiry_iso)
+            min_dt = datetime.date.fromisoformat(min(norm_dates))
+            max_dt = datetime.date.fromisoformat(max(norm_dates))
+        except ValueError:
+            return
+        # Show marker if expiry falls inside the plotted window or within 7 days ahead
+        if not (min_dt <= exp_dt <= max_dt + datetime.timedelta(days=7)):
+            return
+        marker_x = expiry_iso if expiry_iso in norm_dates else norm_dates[-1]
+        is_upcoming = expiry_iso not in norm_dates
+        ann_txt = f"{label_txt} (upcoming)" if is_upcoming else label_txt
+        fig.add_vline(
+            x=marker_x,
+            line_width=1.4,
+            line_dash="dot",
+            line_color="#FCD34D",
+            opacity=0.85,
+        )
+        fig.add_annotation(
+            x=marker_x,
+            y=1.01,
+            xref="x",
+            yref="paper",
+            text=ann_txt,
+            showarrow=False,
+            xanchor="right" if marker_x == norm_dates[-1] else "left",
+            yanchor="bottom",
+            font=dict(size=9.5, color="#FCD34D"),
+            bgcolor="rgba(58, 37, 10, 0.85)",
+            bordercolor="#B45309",
+            borderwidth=1,
+            borderpad=2,
+        )
+
     # ====================================================
     # Chart 1: Foreign Flow & Cost Basis vs S50 Price
     # ====================================================
@@ -2938,7 +3056,12 @@ def build_interactive_dashboard(
 
     f_bar_colors = ["#00E676" if x >= 0 else "#FF1744" for x in f_net]
 
-    fig1 = make_subplots(specs=[[{"secondary_y": True}]])
+    fig1 = make_subplots(
+        rows=2, cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.08,
+        row_heights=[0.66, 0.34],
+    )
     fig1.add_trace(
         go.Scatter(
             x=f_dates, y=f_px,
@@ -2947,7 +3070,7 @@ def build_interactive_dashboard(
             marker=dict(size=5),
             hovertemplate="<b>%{x}</b><br>S50 Close: %{y:.1f} pts<extra></extra>"
         ),
-        secondary_y=False
+        row=1, col=1,
     )
     fig1.add_trace(
         go.Scatter(
@@ -2956,25 +3079,28 @@ def build_interactive_dashboard(
             line=dict(color="#FFD600", width=2, dash="dash"),
             hovertemplate="<b>%{x}</b><br>Foreign Cost: %{y:.1f} pts<extra></extra>"
         ),
-        secondary_y=False
+        row=1, col=1,
     )
     fig1.add_trace(
         go.Bar(
             x=f_dates, y=f_net,
             name="Daily Foreign Net",
-            marker_color=f_bar_colors, opacity=0.45,
+            marker_color=f_bar_colors, opacity=0.78,
             hovertemplate="<b>%{x}</b><br>Foreign Net: %{y:+,} contracts<extra></extra>"
         ),
-        secondary_y=True
+        row=2, col=1,
     )
+    if _front_expiry_iso:
+        _exp_lbl = f"{front_series} Exp {front_expiry or _front_expiry_iso}"
+        _add_expiry_marker(fig1, f_dates, _front_expiry_iso, _exp_lbl)
     fig1.update_layout(**_base_layout(
-        height=450,
-        margin=dict(l=64, r=68, t=76, b=48),
+        height=520,
+        margin=dict(l=64, r=36, t=80, b=46),
         legend_y=1.08,
     ))
     fig1.update_xaxes(gridcolor="#26354A", fixedrange=True)
-    fig1.update_yaxes(title_text="Price (pts)", gridcolor="#26354A", fixedrange=True, secondary_y=False)
-    fig1.update_yaxes(title_text="Foreign Net", showgrid=False, fixedrange=True, secondary_y=True)
+    fig1.update_yaxes(title_text="Price (pts)", gridcolor="#26354A", fixedrange=True, row=1, col=1)
+    fig1.update_yaxes(title_text="Foreign Net", gridcolor="#26354A", zeroline=True, zerolinecolor="#475569", fixedrange=True, row=2, col=1)
 
     # Takeaways for Chart 1
     latest_px = f_px[-1]
@@ -2982,12 +3108,23 @@ def build_interactive_dashboard(
     cost_diff = latest_px - latest_cost
     latest_net = f_net[-1]
     latest_date = f_dates[-1]
-    if cost_diff > 0.2:
-        cost_pos_txt = f"อยู่เหนือต้นทุนเฉลี่ยต่างชาติ (+{cost_diff:.1f} จุด) สะท้อนฝั่ง Long ยังได้เปรียบ"
-    elif cost_diff < -0.2:
-        cost_pos_txt = f"อยู่ต่ำกว่าต้นทุนเฉลี่ยต่างชาติ ({cost_diff:.1f} จุด) สะท้อนแรงกดดันฝั่ง Short/ขาดทุนฝั่ง Long"
+    cum_f_net = foreign_footprint.get("cum_foreign_net") if foreign_footprint else None
+    cost_basis_deadband = 2.0
+    if cost_diff >= cost_basis_deadband:
+        if cum_f_net is not None and int(cum_f_net) < 0:
+            cost_pos_txt = f"อยู่เหนือต้นทุนเฉลี่ยต่างชาติ (+{cost_diff:.1f} จุด) — สถานะสะสมสุทธิฝั่ง Short เผชิญแรงกดดัน"
+        else:
+            cost_pos_txt = f"อยู่เหนือต้นทุนเฉลี่ยต่างชาติ (+{cost_diff:.1f} จุด) สะท้อนฝั่ง Long ยังได้เปรียบ"
+    elif cost_diff <= -cost_basis_deadband:
+        if cum_f_net is not None and int(cum_f_net) < 0:
+            cost_pos_txt = f"อยู่ต่ำกว่าต้นทุนเฉลี่ยต่างชาติ ({cost_diff:.1f} จุด) — สถานะสะสมสุทธิฝั่ง Short ได้เปรียบ"
+        else:
+            cost_pos_txt = f"อยู่ต่ำกว่าต้นทุนเฉลี่ยต่างชาติ ({cost_diff:.1f} จุด) สะท้อนแรงกดดันฝั่ง Short/ขาดทุนฝั่ง Long"
     else:
-        cost_pos_txt = f"ใกล้เคียงต้นทุนเฉลี่ยต่างชาติ ({cost_diff:+.1f} จุด) เป็นจุดสมดุลระยะสั้น"
+        cost_pos_txt = (
+            f"Near Cost / Neutral — ใกล้เคียงต้นทุนเฉลี่ยต่างชาติ ({cost_diff:+.1f} จุด, "
+            f"อยู่ในกรอบ ±{cost_basis_deadband:.1f} จุด) เป็นจุดสมดุลระยะสั้น"
+        )
 
     c1_bullets = [
         f"<strong>ราคาปิดเทียบต้นทุนต่างชาติ:</strong> S50 ล่าสุด <code>{latest_px:.1f}</code> vs ต้นทุนเฉลี่ย <code>{latest_cost:.1f}</code> ({cost_pos_txt})",
@@ -3001,8 +3138,8 @@ def build_interactive_dashboard(
         )
     if foreign_footprint:
         fp_parts = []
-        if foreign_footprint.get("cum_foreign_net") is not None:
-            fp_parts.append(f"สะสม <code>{int(foreign_footprint['cum_foreign_net']):+,}</code> สัญญา")
+        if cum_f_net is not None:
+            fp_parts.append(f"สะสม <code>{int(cum_f_net):+,}</code> สัญญา")
         if foreign_footprint.get("z_desc"):
             fp_parts.append(_esc_html(foreign_footprint["z_desc"]))
         if foreign_footprint.get("divergence_text"):
@@ -3010,10 +3147,74 @@ def build_interactive_dashboard(
         if fp_parts:
             c1_bullets.append("<strong>Footprint:</strong> " + " | ".join(fp_parts))
 
+    _c1_n_oi_pct = next_series_info.get("oi_pct") if next_series_info else None
+    _c1_is_rollover = (
+        (front_dte is not None and front_dte <= 5)
+        or (_c1_n_oi_pct is not None and _c1_n_oi_pct >= 50)
+    )
+    if _c1_is_rollover:
+        _ro_details = []
+        if front_dte is not None:
+            _ro_details.append(f"{_esc_html(front_series)} DTE ~{int(round(front_dte))}d")
+        if _c1_n_oi_pct is not None and next_series != front_series:
+            _ro_details.append(f"{_esc_html(next_series)} ถือ {_c1_n_oi_pct:.0f}% OI")
+        _ro_ctx = " · ".join(_ro_details) if _ro_details else "ช่วงใกล้หมดอายุ"
+        c1_bullets.append(
+            f"<strong>หมายเหตุ Rollover / Expiry:</strong> {_ro_ctx} — "
+            f"ยอด Foreign Net และ Running Cost Basis อาจได้รับผลจากการ Roll สัญญาข้ามซีรีส์ "
+            f"ไม่ควรตีความว่าเป็นการเปิดสถานะใหม่ล้วน ๆ"
+        )
+    c1_bullets.append(
+        "<strong>Research Note:</strong> ยอด EOD Foreign Net เป็นข้อมูลรวมทุกซีรีส์ (ไม่มี <code>foreign_oi</code> แยกซีรีส์) "
+        "— ตรวจสอบสถิติจริง (live backtest) ด้วย <code>research/foreign_flow_hypothesis.py</code> ก่อนใช้อ้างอิงเชิงพยากรณ์"
+    )
+
     # ====================================================
     # Chart 2: Volatility Regime (ATM IV vs Daily RV)
     # ====================================================
-    fig2 = go.Figure()
+    _rv_min_bars = 310
+
+    def _rv_bar_count(entry: dict) -> Optional[int]:
+        raw_bc = entry.get("bar_count")
+        if raw_bc is None:
+            raw_bc = entry.get("rv_bars")
+        if raw_bc is None:
+            return None
+        try:
+            return int(raw_bc)
+        except (TypeError, ValueError):
+            return None
+
+    def _is_qualified_rv(entry: dict) -> bool:
+        raw_rv = entry.get("rv_annualized")
+        if raw_rv is None:
+            return False
+        try:
+            if not math.isfinite(float(raw_rv)):
+                return False
+        except (TypeError, ValueError):
+            return False
+        bc = _rv_bar_count(entry)
+        return bc is None or bc >= _rv_min_bars
+
+    def _is_partial_rv(entry: dict) -> bool:
+        raw_rv = entry.get("rv_annualized")
+        if raw_rv is None:
+            return False
+        try:
+            if not math.isfinite(float(raw_rv)):
+                return False
+        except (TypeError, ValueError):
+            return False
+        bc = _rv_bar_count(entry)
+        return bc is not None and bc < _rv_min_bars
+
+    fig2 = make_subplots(
+        rows=2, cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.08,
+        row_heights=[0.66, 0.34],
+    )
     if vol_time_series:
         v_dates = [v.get("trade_date") or v.get("date") for v in vol_time_series]
         v_iv = [
@@ -3023,10 +3224,24 @@ def build_interactive_dashboard(
             for v in vol_time_series
         ]
         v_rv = [
-            float(v["rv_annualized"]) * 100.0
-            if v.get("rv_annualized") is not None and math.isfinite(float(v["rv_annualized"]))
-            else None
+            float(v["rv_annualized"]) * 100.0 if _is_qualified_rv(v) else None
             for v in vol_time_series
+        ]
+        v_rv_partial = [
+            float(v["rv_annualized"]) * 100.0 if _is_partial_rv(v) else None
+            for v in vol_time_series
+        ]
+        v_rv_partial_bars = [
+            _rv_bar_count(v) if _is_partial_rv(v) else None
+            for v in vol_time_series
+        ]
+        v_spread = [
+            (iv_v - rv_v) if (iv_v is not None and rv_v is not None) else None
+            for iv_v, rv_v in zip(v_iv, v_rv)
+        ]
+        v_spread_colors = [
+            "#00E676" if (s is not None and s >= 0) else "#FF5252"
+            for s in v_spread
         ]
 
         fig2.add_trace(
@@ -3037,18 +3252,44 @@ def build_interactive_dashboard(
                 marker=dict(size=5),
                 connectgaps=True,
                 hovertemplate="<b>%{x}</b><br>ATM IV: %{y:.2f}%<extra></extra>"
-            )
+            ),
+            row=1, col=1,
         )
         fig2.add_trace(
             go.Scatter(
                 x=v_dates, y=v_rv,
-                mode="lines+markers", name="Daily RV (%) [≥310 bars]",
+                mode="lines+markers", name=f"Daily RV (%) [≥{_rv_min_bars} bars]",
                 line=dict(color="#00E676", width=2.2),
                 marker=dict(size=6, symbol="diamond"),
                 connectgaps=False,
                 hovertemplate="<b>%{x}</b><br>Daily RV: %{y:.2f}%<extra></extra>"
-            )
+            ),
+            row=1, col=1,
         )
+        if any(p is not None for p in v_rv_partial):
+            fig2.add_trace(
+                go.Scatter(
+                    x=v_dates, y=v_rv_partial,
+                    customdata=v_rv_partial_bars,
+                    mode="markers", name=f"Partial RV (<{_rv_min_bars} bars, excluded)",
+                    marker=dict(size=8, symbol="triangle-up-open", color="#FFB74D", line=dict(width=1.8, color="#FFB74D")),
+                    hovertemplate="<b>%{x}</b><br>Partial RV: %{y:.2f}% (%{customdata} bars &lt; 310, unqualified)<extra></extra>"
+                ),
+                row=1, col=1,
+            )
+        fig2.add_trace(
+            go.Bar(
+                x=v_dates, y=v_spread,
+                name="IV - RV Spread (vol pts)",
+                marker_color=v_spread_colors,
+                opacity=0.82,
+                hovertemplate="<b>%{x}</b><br>IV–RV Spread: %{y:+.2f} vol pts<extra></extra>"
+            ),
+            row=2, col=1,
+        )
+        if _front_expiry_iso:
+            _exp_lbl = f"{front_series} Exp {front_expiry or _front_expiry_iso}"
+            _add_expiry_marker(fig2, v_dates, _front_expiry_iso, _exp_lbl)
     else:
         fig2.add_annotation(
             text="ไม่มีข้อมูล ATM IV / RV ย้อนหลัง",
@@ -3057,12 +3298,13 @@ def build_interactive_dashboard(
             font=dict(size=14, color="#94A3B8"),
         )
     fig2.update_layout(**_base_layout(
-        height=400,
-        margin=dict(l=64, r=32, t=68, b=48),
-        legend_y=1.06,
+        height=500,
+        margin=dict(l=64, r=32, t=76, b=46),
+        legend_y=1.08,
     ))
     fig2.update_xaxes(gridcolor="#26354A", fixedrange=True)
-    fig2.update_yaxes(title_text="Volatility (%)", gridcolor="#26354A", fixedrange=True)
+    fig2.update_yaxes(title_text="Volatility (%)", gridcolor="#26354A", fixedrange=True, row=1, col=1)
+    fig2.update_yaxes(title_text="IV - RV (pts)", gridcolor="#26354A", zeroline=True, zerolinecolor="#475569", fixedrange=True, row=2, col=1)
 
     # Takeaways for Chart 2
     if vol_time_series:
@@ -3074,17 +3316,32 @@ def build_interactive_dashboard(
         valid_rv_pts = [
             (v.get("trade_date") or v.get("date"), float(v["rv_annualized"]) * 100.0)
             for v in vol_time_series
-            if v.get("rv_annualized") is not None and math.isfinite(float(v["rv_annualized"]))
+            if _is_qualified_rv(v)
+        ]
+        partial_rv_pts = [
+            (v.get("trade_date") or v.get("date"), float(v["rv_annualized"]) * 100.0, _rv_bar_count(v))
+            for v in vol_time_series
+            if _is_partial_rv(v)
         ]
         c2_bullets = []
+        _dte_ctx = f" | DTE ~<code>{int(round(front_dte))}d</code> ({_esc_html(front_series)})" if front_dte is not None else ""
+        c2_bullets.append(
+            f"<strong>RV Coverage &amp; DTE:</strong> <code>{len(valid_rv_pts)}/{len(vol_time_series)}</code> วัน "
+            f"(เกณฑ์ ≥{_rv_min_bars} bars){_dte_ctx}"
+        )
         if valid_iv_pts:
             iv_d, iv_val = valid_iv_pts[-1]
             c2_bullets.append(f"<strong>ATM IV ล่าสุด ({_esc_html(iv_d)}):</strong> <code>{iv_val:.2f}%</code>")
         if valid_rv_pts:
             rv_d, rv_val = valid_rv_pts[-1]
-            c2_bullets.append(f"<strong>Daily RV ล่าสุด ({_esc_html(rv_d)}):</strong> <code>{rv_val:.2f}%</code> (มีข้อมูล RV ครบเกณฑ์ ≥310 bars จำนวน <code>{len(valid_rv_pts)}/{len(vol_time_series)}</code> วัน)")
+            c2_bullets.append(f"<strong>Daily RV ล่าสุด ({_esc_html(rv_d)}):</strong> <code>{rv_val:.2f}%</code> (มีข้อมูล RV ครบเกณฑ์ ≥{_rv_min_bars} bars จำนวน <code>{len(valid_rv_pts)}/{len(vol_time_series)}</code> วัน)")
         else:
-            c2_bullets.append(f"<strong>Daily RV:</strong> ยังไม่มีวันที่ผ่านเกณฑ์ ≥310 bars จากทั้งหมด <code>{len(vol_time_series)}</code> วัน")
+            c2_bullets.append(f"<strong>Daily RV:</strong> ยังไม่มีวันที่ผ่านเกณฑ์ ≥{_rv_min_bars} bars จากทั้งหมด <code>{len(vol_time_series)}</code> วัน")
+        if partial_rv_pts:
+            c2_bullets.append(
+                f"<strong>วันที่ข้อมูลไม่ครบ (Partial &lt;{_rv_min_bars} bars):</strong> "
+                f"แยก <code>{len(partial_rv_pts)}</code> วันออกจากเส้น RV หลัก (แสดงเป็นสัญลักษณ์สามเหลี่ยมโปร่งเพื่อไม่ให้ลากเส้นต่อเนื่องข้ามช่วงที่ข้อมูลไม่สมบูรณ์)"
+            )
         iv_by_date = {str(d): v for d, v in valid_iv_pts if d is not None}
         rv_by_date = {str(d): v for d, v in valid_rv_pts if d is not None}
         common_dates = sorted(set(iv_by_date) & set(rv_by_date))
@@ -3124,6 +3381,35 @@ def build_interactive_dashboard(
             return f"{scaled:+.3f} {unit_label}"
         return f"{scaled:+.4f} {unit_label}"
 
+    has_next_panel = (
+        next_series != front_series
+        and next_series_metrics is not None
+        and next_series_metrics.get("res_df") is not None
+        and not next_series_metrics["res_df"].empty
+    )
+
+    # Normalize Y-axis unit across front & next panels so side-by-side comparisons never mix THB/pt and kTHB/pt.
+    def _max_abs_gex_mb(df: pd.DataFrame) -> float:
+        if df is None or df.empty or "net_gex_mb" not in df.columns:
+            return 0.0
+        vals = df["net_gex_mb"].dropna().abs()
+        return float(vals.max()) if not vals.empty else 0.0
+
+    shared_max_abs_gex = max(
+        _max_abs_gex_mb(res_df),
+        _max_abs_gex_mb(next_series_metrics["res_df"]) if has_next_panel else 0.0,
+    )
+    if 0.0 < shared_max_abs_gex < 0.05:
+        shared_gex_scale = 1e3
+        shared_gex_unit = "kTHB/pt"
+        shared_gex_hover_fmt = "+,.3f" if shared_max_abs_gex < 0.005 else "+,.2f"
+    else:
+        shared_gex_scale = 1.0
+        shared_gex_unit = "MB/pt"
+        shared_gex_hover_fmt = "+,.3f"
+
+    c3_plot_width_px = 420.0 if has_next_panel else 820.0
+
     def _build_chart3_gex(
         series_name: str,
         ref_px: float,
@@ -3134,21 +3420,12 @@ def build_interactive_dashboard(
         mp_val: Optional[float],
         u1sd: Optional[float],
         l1sd: Optional[float],
+        gex_scale: float = shared_gex_scale,
+        gex_unit: str = shared_gex_unit,
+        gex_hover_fmt: str = shared_gex_hover_fmt,
+        plot_width_px: float = c3_plot_width_px,
     ) -> Tuple[go.Figure, List[str], List[float]]:
         fig = go.Figure()
-        max_abs_gex = (
-            float(gex_df["net_gex_mb"].abs().max())
-            if (not gex_df.empty and "net_gex_mb" in gex_df.columns)
-            else 0.0
-        )
-        # Choose display scale so small near-expiry GEX never collapses to +0.00 / 0.00
-        if 0.0 < max_abs_gex < 0.001:
-            gex_scale, gex_unit, gex_hover_fmt = 1e6, "THB/pt", "+,.1f"
-        elif 0.0 < max_abs_gex < 0.05:
-            gex_scale, gex_unit, gex_hover_fmt = 1e3, "kTHB/pt", "+,.2f"
-        else:
-            gex_scale, gex_unit, gex_hover_fmt = 1.0, "MB/pt", "+,.3f"
-
         y_vals = (gex_df["net_gex_mb"] * gex_scale) if not gex_df.empty else []
         colors = ["#00E676" if x >= 0 else "#FF1744" for x in gex_df["net_gex_mb"]] if not gex_df.empty else []
 
@@ -3193,7 +3470,7 @@ def build_interactive_dashboard(
             vlines.append({"x": flip_val, "width": 2.5, "dash": "dot", "color": "#FFD600", "text": f"Flip: {flip_val:.1f}", "font_size": 10.5, "prefer": "bottom"})
 
         strikes_list = [float(s) for s in gex_df["strike"].tolist()] if not gex_df.empty else []
-        top_t, bot_t = _add_non_overlapping_vlines(fig, vlines, strikes_list)
+        top_t, bot_t = _add_non_overlapping_vlines(fig, vlines, strikes_list, plot_width_px=plot_width_px)
         m_t = 76 + top_t * 28
         m_b = 54 + bot_t * 28
         fig.update_layout(**_base_layout(
@@ -3246,12 +3523,6 @@ def build_interactive_dashboard(
         front_series, futures_ref, res_df, gamma_flip_cum, call_wall, put_wall, max_pain, upper_1sd, lower_1sd
     )
 
-    has_next_panel = (
-        next_series != front_series
-        and next_series_metrics is not None
-        and next_series_metrics.get("res_df") is not None
-        and not next_series_metrics["res_df"].empty
-    )
     if has_next_panel:
         n_res_df = next_series_metrics["res_df"]
         n_px = float(next_ref) if next_ref is not None else float(
@@ -3279,16 +3550,39 @@ def build_interactive_dashboard(
     p_front = pd.DataFrame()
     c_next = pd.DataFrame()
     iv_clipped_count = 0
+    iv_illiquid_count = 0
     iv_cap_pct = 45.0
+    _iv_extreme_wing_cap = 0.60
+    _iv_hard_cap = 1.00
+    _iv_min_wing_oi = 10
 
-    def _clip_iv_outliers(df: pd.DataFrame) -> Tuple[pd.DataFrame, int, float]:
+    def _clip_iv_outliers(df: pd.DataFrame) -> Tuple[pd.DataFrame, int, int, float]:
         if df.empty:
-            return df, 0, 45.0
+            return df, 0, 0, 45.0
         vals = df["iv"].astype(float)
         med = float(vals.median()) if len(vals) else 0.15
         cap = max(0.45, med * 2.5)
-        keep_mask = (vals > 0.0) & (vals <= cap)
-        return df[keep_mask].copy(), int((~keep_mask).sum()), cap * 100.0
+        cap_mask = (vals > 0.0) & (vals <= cap) & (vals <= _iv_hard_cap)
+        illiquid_mask = pd.Series(False, index=df.index)
+        if "oi" in df.columns:
+            oi_vals = pd.to_numeric(df["oi"], errors="coerce").fillna(0.0)
+            # Flag extreme wing strikes (>60% IV) with low OI (<10) even if median IV lifted dynamic cap
+            illiquid_mask = (vals > _iv_extreme_wing_cap) & (oi_vals < _iv_min_wing_oi)
+        keep_mask = cap_mask & (~illiquid_mask)
+        illiquid_dropped = int((illiquid_mask & cap_mask).sum())
+        spike_dropped = int((~cap_mask).sum())
+        return df[keep_mask].copy(), spike_dropped, illiquid_dropped, cap * 100.0
+
+    def _iv_hover_kwargs(df: pd.DataFrame, label: str) -> dict:
+        if "oi" in df.columns:
+            oi_vals = pd.to_numeric(df["oi"], errors="coerce").fillna(0).astype(int).tolist()
+            return {
+                "customdata": oi_vals,
+                "hovertemplate": f"<b>%{{x}} {label}</b><br>IV: %{{y:.2f}}%<br>OI: %{{customdata:,}}<extra></extra>",
+            }
+        return {
+            "hovertemplate": f"<b>%{{x}} {label}</b><br>IV: %{{y:.2f}}%<extra></extra>",
+        }
 
     n_term_ref = float(next_ref) if next_ref is not None else float(
         next_series_info.get("settlement") if (next_series_info and next_series_info.get("settlement") is not None) else futures_ref
@@ -3298,9 +3592,10 @@ def build_interactive_dashboard(
         _front_otypes = iv_df_front["option_type"].astype(str).str.strip().str.upper()
         c_front_raw = iv_df_front[(_front_otypes == "C") & (iv_df_front["iv"].notnull())].sort_values("strike")
         p_front_raw = iv_df_front[(_front_otypes == "P") & (iv_df_front["iv"].notnull())].sort_values("strike")
-        c_front, _c_clip, _c_cap = _clip_iv_outliers(c_front_raw)
-        p_front, _p_clip, _p_cap = _clip_iv_outliers(p_front_raw)
+        c_front, _c_clip, _c_ill, _c_cap = _clip_iv_outliers(c_front_raw)
+        p_front, _p_clip, _p_ill, _p_cap = _clip_iv_outliers(p_front_raw)
         iv_clipped_count += _c_clip + _p_clip
+        iv_illiquid_count += _c_ill + _p_ill
         iv_cap_pct = max(iv_cap_pct, _c_cap, _p_cap)
         if not c_front.empty:
             fig4.add_trace(
@@ -3309,7 +3604,7 @@ def build_interactive_dashboard(
                     mode="lines+markers", name=f"{front_series} Call IV (%)",
                     line=dict(color="#00E5FF", width=2.2),
                     marker=dict(size=5),
-                    hovertemplate="<b>%{x} Call</b><br>IV: %{y:.2f}%<extra></extra>"
+                    **_iv_hover_kwargs(c_front, "Call"),
                 )
             )
         if not p_front.empty:
@@ -3319,15 +3614,16 @@ def build_interactive_dashboard(
                     mode="lines+markers", name=f"{front_series} Put IV (%)",
                     line=dict(color="#FF4081", width=2.2),
                     marker=dict(size=5),
-                    hovertemplate="<b>%{x} Put</b><br>IV: %{y:.2f}%<extra></extra>"
+                    **_iv_hover_kwargs(p_front, "Put"),
                 )
             )
 
     if not iv_df_next.empty and next_series != front_series:
         _next_otypes = iv_df_next["option_type"].astype(str).str.strip().str.upper()
         c_next_raw = iv_df_next[(_next_otypes == "C") & (iv_df_next["iv"].notnull())].sort_values("strike")
-        c_next, _n_clip, _n_cap = _clip_iv_outliers(c_next_raw)
+        c_next, _n_clip, _n_ill, _n_cap = _clip_iv_outliers(c_next_raw)
         iv_clipped_count += _n_clip
+        iv_illiquid_count += _n_ill
         iv_cap_pct = max(iv_cap_pct, _n_cap)
         if not c_next.empty:
             fig4.add_trace(
@@ -3335,7 +3631,7 @@ def build_interactive_dashboard(
                     x=c_next["strike"], y=c_next["iv"] * 100.0,
                     mode="lines", name=f"{next_series} Term Skew (%)",
                     line=dict(color="#B388FF", width=1.8, dash="dot"),
-                    hovertemplate="<b>%{x} Next Q</b><br>IV: %{y:.2f}%<extra></extra>"
+                    **_iv_hover_kwargs(c_next, "Next Q"),
                 )
             )
 
@@ -3389,19 +3685,46 @@ def build_interactive_dashboard(
         if not c_next.empty and not c_front.empty:
             f_atm_row = c_front.iloc[(c_front["strike"] - futures_ref).abs().argsort()[:1]].iloc[0]
             n_atm_row = c_next.iloc[(c_next["strike"] - n_term_ref).abs().argsort()[:1]].iloc[0]
+            f_atm_k = float(f_atm_row["strike"])
+            n_atm_k = float(n_atm_row["strike"])
             front_atm_iv = float(f_atm_row["iv"] * 100.0)
             next_atm_iv = float(n_atm_row["iv"] * 100.0)
             term_diff = next_atm_iv - front_atm_iv
             term_state = "Contango (ซีรีส์ถัดไปแพงกว่า)" if term_diff >= 0 else "Backwardation (ซีรีส์ใกล้แพงกว่า)"
+            if abs(f_atm_k - n_atm_k) >= 0.5:
+                same_k_rows = c_next[c_next["strike"].astype(float).sub(f_atm_k).abs() < 0.05]
+                same_k_note = ""
+                if not same_k_rows.empty:
+                    same_k_iv = float(same_k_rows.iloc[0]["iv"] * 100.0)
+                    same_k_diff = same_k_iv - front_atm_iv
+                    same_k_note = (
+                        f" | เทียบ Strike เดียวกัน @{f_atm_k:.0f}: "
+                        f"<code>{front_atm_iv:.2f}%</code> vs <code>{same_k_iv:.2f}%</code> (Δ<code>{same_k_diff:+.2f}%</code>)"
+                    )
+                c4_bullets.append(
+                    f"<strong>Term Structure ({_esc_html(front_series)} vs {_esc_html(next_series)} — "
+                    f"ATM คนละ Strike, F={futures_ref:.1f} vs {n_term_ref:.1f}):</strong> "
+                    f"@{f_atm_k:.0f} <code>{front_atm_iv:.2f}%</code> vs "
+                    f"@{n_atm_k:.0f} <code>{next_atm_iv:.2f}%</code> ({term_state}){same_k_note}"
+                )
+            else:
+                c4_bullets.append(
+                    f"<strong>Term Structure ({_esc_html(front_series)} vs {_esc_html(next_series)} — Strike เดียวกัน):</strong> "
+                    f"@{f_atm_k:.0f} <code>{front_atm_iv:.2f}%</code> vs "
+                    f"@{n_atm_k:.0f} <code>{next_atm_iv:.2f}%</code> ({term_state})"
+                )
+        if iv_clipped_count > 0 or iv_illiquid_count > 0:
+            _total_iv_dropped = iv_clipped_count + iv_illiquid_count
+            _drop_reasons = []
+            if iv_clipped_count > 0:
+                _drop_reasons.append(f"spike &gt;<code>{iv_cap_pct:.0f}%</code> จำนวน <code>{iv_clipped_count}</code> จุด")
+            if iv_illiquid_count > 0:
+                _drop_reasons.append(
+                    f"wing &gt;<code>{_iv_extreme_wing_cap*100:.0f}%</code> ที่ OI&lt;{int(_iv_min_wing_oi)} จำนวน <code>{iv_illiquid_count}</code> จุด"
+                )
             c4_bullets.append(
-                f"<strong>Term Structure ({_esc_html(front_series)} vs {_esc_html(next_series)}):</strong> "
-                f"@{float(f_atm_row['strike']):.0f} <code>{front_atm_iv:.2f}%</code> vs "
-                f"@{float(n_atm_row['strike']):.0f} <code>{next_atm_iv:.2f}%</code> ({term_state})"
-            )
-        if iv_clipped_count > 0:
-            c4_bullets.append(
-                f"<strong>หมายเหตุคุณภาพ IV:</strong> ตัดค่าผิดปกติ (Outlier) <code>{iv_clipped_count}</code> จุด "
-                f"ที่สูงเกิน <code>{iv_cap_pct:.0f}%</code> ออกจากกราฟ (มักเกิดจาก OTM สภาพคล่องต่ำ)"
+                f"<strong>หมายเหตุคุณภาพ IV:</strong> ตัดค่าผิดปกติ (Outlier) <code>{_total_iv_dropped}</code> จุด "
+                f"({' / '.join(_drop_reasons)}) ออกจากกราฟ (มักเกิดจาก OTM สภาพคล่องต่ำ)"
             )
     else:
         c4_bullets.append(
@@ -3419,6 +3742,7 @@ def build_interactive_dashboard(
         p_wall: Optional[float],
         mp_val: Optional[float],
         strikes_list: List[float],
+        oi_share_pct: Optional[float] = None,
     ) -> Tuple[go.Figure, List[str]]:
         fig = go.Figure()
         fig.add_trace(
@@ -3462,11 +3786,12 @@ def build_interactive_dashboard(
             tot_call_oi = int(gex_df["call_oi"].sum())
             tot_put_oi = int(gex_df["put_oi"].sum())
             pcr_txt = f"<code>{tot_put_oi / tot_call_oi:.2f}</code>" if tot_call_oi > 0 else "N/A"
+            share_txt = f" | สัดส่วน OI: <code>{oi_share_pct:.1f}%</code>" if oi_share_pct is not None else ""
             top_call_row = gex_df.loc[gex_df["call_oi"].idxmax()]
             top_put_row = gex_df.loc[gex_df["put_oi"].idxmax()]
             bullets.append(
                 f"<strong>ภาพรวม OI ({_esc_html(series_name)}):</strong> Call OI รวม <code>{tot_call_oi:,}</code> | "
-                f"Put OI รวม <code>{tot_put_oi:,}</code> | Put/Call Ratio = {pcr_txt}"
+                f"Put OI รวม <code>{tot_put_oi:,}</code> | Put/Call Ratio = {pcr_txt}{share_txt}"
             )
             bullets.append(
                 f"<strong>จุดกระจุกตัวสูงสุด:</strong> Call OI หนาสุดที่ Strike <code>{float(top_call_row['strike']):.0f}</code> "
@@ -3485,7 +3810,20 @@ def build_interactive_dashboard(
             bullets.append(f"<strong>Max Pain:</strong> <code>{mp_str}</code> (ไม่มีข้อมูลกระจายตัว OI ราย Strike)")
         return fig, bullets
 
-    fig5, c5_bullets = _build_chart5_oi(front_series, futures_ref, res_df, call_wall, put_wall, max_pain, c3_strikes)
+    _front_opt_oi_tot = int(res_df["call_oi"].sum() + res_df["put_oi"].sum()) if (not res_df.empty and "call_oi" in res_df.columns and "put_oi" in res_df.columns) else 0
+    _next_opt_oi_tot = (
+        int(next_series_metrics["res_df"]["call_oi"].sum() + next_series_metrics["res_df"]["put_oi"].sum())
+        if (has_next_panel and "call_oi" in next_series_metrics["res_df"].columns and "put_oi" in next_series_metrics["res_df"].columns)
+        else 0
+    )
+    _combined_opt_oi = _front_opt_oi_tot + _next_opt_oi_tot
+    _front_opt_share_pct = (_front_opt_oi_tot / _combined_opt_oi * 100.0) if (has_next_panel and _combined_opt_oi > 0) else None
+    _next_opt_share_pct = (_next_opt_oi_tot / _combined_opt_oi * 100.0) if (has_next_panel and _combined_opt_oi > 0) else None
+
+    fig5, c5_bullets = _build_chart5_oi(
+        front_series, futures_ref, res_df, call_wall, put_wall, max_pain, c3_strikes,
+        oi_share_pct=_front_opt_share_pct,
+    )
     if has_next_panel:
         n_res_df = next_series_metrics["res_df"]
         n_px = float(next_ref) if next_ref is not None else float(
@@ -3499,6 +3837,7 @@ def build_interactive_dashboard(
             next_series_metrics.get("put_wall"),
             next_series_metrics.get("max_pain"),
             c3_strikes_next,
+            oi_share_pct=_next_opt_share_pct,
         )
     else:
         fig5_next, c5_bullets_next = None, []
@@ -3518,6 +3857,11 @@ def build_interactive_dashboard(
     chart4_html = fig4.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
     chart5_html = fig5.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
 
+    _front_dte_chip = _dte_chip_html(front_series, front_dte, front_expiry, is_next=False)
+    _next_dte_chip = _dte_chip_html(next_series, _n_dte_top, _n_exp_top, is_next=True) if next_series != front_series else ""
+    _dte_row_front = f'<div class="chart-dte-row">{_front_dte_chip}</div>'
+    _dte_row_both = f'<div class="chart-dte-row">{_front_dte_chip}{_next_dte_chip}</div>'
+
     c3_title_front = f"3. Net Gamma Exposure (GEX) Profile by Strike — {_esc_html(front_series)} (200 THB/pt)"
     c5_title_front = f"5. Open Interest Distribution (Call vs Put) &amp; Max Pain ({max_pain:.0f}) — {_esc_html(front_series)}"
     if has_next_panel:
@@ -3531,6 +3875,8 @@ def build_interactive_dashboard(
         c5_title_next = f"5. Open Interest Distribution (Call vs Put) &amp; Max Pain ({n_mp_str}) — {_esc_html(next_series)}"
         f_sub = f"ปัจจุบัน: {_esc_html(front_series)}"
         n_sub = f"ถัดไป: {_esc_html(next_series)}"
+        f_oi_sfx = f" · OI Share {_front_opt_share_pct:.1f}%" if _front_opt_share_pct is not None else ""
+        n_oi_sfx = f" · OI Share {_next_opt_share_pct:.1f}%" if _next_opt_share_pct is not None else ""
         c3_body = (
             f'<div class="dual-series-grid" data-series-grid="3">'
             f'<div class="dual-series-col" data-series-panel="front">'
@@ -3546,11 +3892,11 @@ def build_interactive_dashboard(
         c5_body = (
             f'<div class="dual-series-grid" data-series-grid="5">'
             f'<div class="dual-series-col" data-series-panel="front">'
-            f'<div class="series-subhead">{f_sub}</div>'
+            f'<div class="series-subhead">{f_sub}{f_oi_sfx}</div>'
             f'<div class="chart-plot-wrap">{chart5_html}</div>'
             f'{_render_takeaways_box(5, c5_bullets, accent_color="#FFD600")}</div>'
             f'<div class="dual-series-col" data-series-panel="next">'
-            f'<div class="series-subhead series-subhead-next">{n_sub}</div>'
+            f'<div class="series-subhead series-subhead-next">{n_sub}{n_oi_sfx}</div>'
             f'<div class="chart-plot-wrap">{chart5_next_html}</div>'
             f'{_render_takeaways_box(5, c5_bullets_next, accent_color="#FFD600")}</div>'
             f'</div>'
@@ -3558,31 +3904,36 @@ def build_interactive_dashboard(
         card3_html = f"""
         <section class="chart-card" id="chart-card-3">
             <h2 class="chart-title" id="chart-title-3" data-both="{_esc_html(c3_title_both)}" data-front="{_esc_html(c3_title_front)}" data-next="{_esc_html(c3_title_next)}">{c3_title_both}</h2>
+            {_dte_row_both}
             {c3_body}
         </section>"""
         card5_html = f"""
         <section class="chart-card" id="chart-card-5">
             <h2 class="chart-title" id="chart-title-5" data-both="{_esc_html(c5_title_both)}" data-front="{_esc_html(c5_title_front)}" data-next="{_esc_html(c5_title_next)}">{c5_title_both}</h2>
+            {_dte_row_both}
             {c5_body}
         </section>"""
     else:
         card3_html = f"""
         <section class="chart-card" id="chart-card-3">
             <h2 class="chart-title">{c3_title_front}</h2>
+            {_dte_row_front}
             <div class="chart-plot-wrap">{chart3_html}</div>
             {_render_takeaways_box(3, c3_bullets, accent_color="#00E676")}
         </section>"""
         card5_html = f"""
         <section class="chart-card" id="chart-card-5">
             <h2 class="chart-title">{c5_title_front}</h2>
+            {_dte_row_front}
             <div class="chart-plot-wrap">{chart5_html}</div>
             {_render_takeaways_box(5, c5_bullets, accent_color="#FFD600")}
         </section>"""
 
-    def _std_card(num: int, title: str, plot_html: str, bullets: List[str], accent: str) -> str:
+    def _std_card(num: int, title: str, plot_html: str, bullets: List[str], accent: str, dte_row: str = "") -> str:
         return f"""
         <section class="chart-card" id="chart-card-{num}">
             <h2 class="chart-title">{title}</h2>
+            {dte_row}
             <div class="chart-plot-wrap">
                 {plot_html}
             </div>
@@ -3590,10 +3941,10 @@ def build_interactive_dashboard(
         </section>"""
 
     cards_html = "\n".join([
-        _std_card(1, f"1. Foreign Futures Flow &amp; Running Cost Basis vs S50 Price ({_esc_html(front_series)})", chart1_html, c1_bullets, "#00E5FF"),
-        _std_card(2, "2. Volatility Regime (ATM IV vs Valid Daily Realized Volatility)", chart2_html, c2_bullets, "#BA68C8"),
+        _std_card(1, f"1. Foreign Futures Flow &amp; Running Cost Basis vs S50 Price ({_esc_html(front_series)})", chart1_html, c1_bullets, "#00E5FF", _dte_row_front),
+        _std_card(2, "2. Volatility Regime (ATM IV vs Valid Daily Realized Volatility)", chart2_html, c2_bullets, "#BA68C8", _dte_row_front),
         card3_html,
-        _std_card(4, f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})", chart4_html, c4_bullets, "#FF4081"),
+        _std_card(4, f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})", chart4_html, c4_bullets, "#FF4081", _dte_row_both),
         card5_html,
     ])
 
@@ -3641,10 +3992,7 @@ def build_interactive_dashboard(
     missing_dq: List[str] = []
     partial_dq: List[str] = []
     if vol_time_series:
-        rv_valid_cnt = sum(
-            1 for v in vol_time_series
-            if v.get("rv_annualized") is not None and math.isfinite(float(v["rv_annualized"]))
-        )
+        rv_valid_cnt = sum(1 for v in vol_time_series if _is_qualified_rv(v))
         if rv_valid_cnt == 0:
             missing_dq.append(f"RV 0/{len(vol_time_series)}")
         elif rv_valid_cnt < len(vol_time_series):
@@ -3674,18 +4022,19 @@ def build_interactive_dashboard(
         # Next series currently has no RV/VP/late-session series-specific feed
         partial_dq.append("Next RV/VP/ท้ายตลาด n/a")
 
+    total_iv_dropped = iv_clipped_count + iv_illiquid_count
     if missing_dq:
         badges_html_parts.append(
             f'<span class="badge badge-warn">⚠️ ขาดข้อมูล: {_esc_html(" · ".join(missing_dq))}</span>'
         )
-    elif is_stale_eod or ro_warn or partial_dq or iv_clipped_count > 0:
+    elif is_stale_eod or ro_warn or partial_dq or total_iv_dropped > 0:
         notes: List[str] = []
         if is_stale_eod:
             notes.append("EOD เก่า")
         if ro_warn:
             notes.append("ช่วง Rollover")
-        if iv_clipped_count > 0:
-            notes.append(f"ตัด IV spike {iv_clipped_count} จุด")
+        if total_iv_dropped > 0:
+            notes.append(f"ตัด IV spike {total_iv_dropped} จุด")
         notes.extend(partial_dq)
         badges_html_parts.append(
             f'<span class="badge badge-warn">⚠️ EOD/Chain ครบ · {_esc_html(" / ".join(notes))}</span>'
@@ -3833,6 +4182,32 @@ def build_interactive_dashboard(
             background-color: #0B2E22;
             color: #6EE7B7;
             border-color: #059669;
+        }}
+        .chart-dte-row {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin: -4px 0 10px;
+        }}
+        .dte-chip {{
+            display: inline-block;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 0.74rem;
+            font-weight: 600;
+            background-color: #0F2744;
+            color: #93C5FD;
+            border: 1px solid #1E3A8A;
+        }}
+        .dte-chip-next {{
+            background-color: #21183A;
+            color: #D8B4FE;
+            border-color: #6D28D9;
+        }}
+        .dte-chip-warn {{
+            background-color: #3A250A;
+            color: #FCD34D;
+            border-color: #B45309;
         }}
         .series-toggle {{
             display: flex;
@@ -4755,7 +5130,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         current_atm_iv=atm_iv,
         current_rv=intraday_rv["rv_annualized"],
         is_valid_rv=intraday_rv["is_valid_rv"],
-        lookback_days=60
+        lookback_days=60,
+        current_bar_count=intraday_rv.get("bar_count"),
     )
 
     print("[INTRADAY] Computing 20-Day Rolling Volume Profile (POC, VAH, VAL)...")

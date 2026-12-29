@@ -300,9 +300,10 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
             },
         )
         parts = msg.split("------------------------")
-        # Leading divider, current block, next block, flow/rollover footer, dashboard link
-        self.assertEqual(len(parts), 5)
-        current_block, next_block, footer_block = parts[1], parts[2], parts[3]
+        # Current block, next block, flow/rollover footer, dashboard link (no leading divider)
+        self.assertFalse(msg.startswith("------------------------"))
+        self.assertEqual(len(parts), 4)
+        current_block, next_block, footer_block = parts[0], parts[1], parts[2]
         self.assertIn("📌 <b>S50Z26</b>", current_block)
         self.assertIn("📌 <b>S50H27</b> 991.5", next_block)
         self.assertIn("กรอบ n/a · โหมด: ยังไม่ทราบโซน (n/a)", next_block)
@@ -345,8 +346,9 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
             },
         )
         parts = msg.split("------------------------")
-        self.assertEqual(len(parts), 5)
-        next_block, footer_block = parts[2], parts[3]
+        self.assertFalse(msg.startswith("------------------------"))
+        self.assertEqual(len(parts), 4)
+        next_block, footer_block = parts[1], parts[2]
         self.assertIn("กรอบ 983.7–999.3 (±7.8) · โหมด: แกว่งในกรอบ (ยืน &gt;985.0)", next_block)
         self.assertIn("รับ/ต้าน 975,950 / 1000,1025 · GFlip 985.0 · Opt C 1050 / P 925 · MP 975 · IV 12.5% (RV n/a)", next_block)
         self.assertIn("VP n/a · ท้ายตลาด n/a", next_block)
@@ -357,6 +359,53 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
     def test_compute_series_options_metrics_handles_empty_df(self):
         import pandas as pd
         self.assertIsNone(pmr._compute_series_options_metrics(pd.DataFrame(), 995.0, 0.25, 0.01))
+
+    def test_step4_telegram_header_guards_expiry_reason_and_level_check(self):
+        msg = _playbook(
+            trade_date="2026-12-28",
+            as_of_time_bkk="06:46",
+            front_series="S50Z26",
+            futures_ref=998.8,
+            front_dte=4,
+            front_expiry="29 ธ.ค.",
+            foreign_footprint={"cost_basis": 998.0, "history_days": 45},
+            next_series_info={
+                "series": "S50H27",
+                "settlement": 991.6,
+                "spread": -7.2,
+                "oi_pct": 67.0,
+                "dte": 92,
+                "expiry": "30 มี.ค.",
+            },
+        )
+        # Clear EOD vs generation timestamp
+        self.assertIn("EOD 28 ธ.ค. (สร้าง 06:46)", msg)
+        # Spread pair tag + % OI share
+        self.assertIn("[H27-Z26] สเปรด -7.2 (67% OI)", msg)
+        # Separate meaning tags for no-trade filter vs invalidation
+        self.assertIn("(กรองก่อนเข้า)", msg)
+        self.assertIn("(ผิดทาง/เปลี่ยนโหมด)", msg)
+        # Near-expiry concrete reason on trade legs
+        long_line = [ln for ln in msg.splitlines() if "🟢 Long" in ln][0]
+        self.assertIn("ใกล้หมดอายุ · ครึ่งไม้", long_line)
+        # Exactly 1 meaning-first level check line respecting +/-2.0 deadband
+        lc_lines = [ln for ln in msg.splitlines() if "📊 " in ln]
+        self.assertEqual(len(lc_lines), 1)
+        self.assertIn("n=45d", lc_lines[0])
+        self.assertIn("Near Cost/Neutral", lc_lines[0])
+
+    def test_step4_level_check_small_n_and_low_rr_reason(self):
+        msg_small = _playbook(
+            foreign_footprint={"cost_basis": 995.0, "history_days": 8},
+            futures_ref=1000.6,
+            expected_move_1d=7.0,
+            upper_1sd=1007.6,
+            lower_1sd=993.6,
+            tactical_levels={"res_1": 1005, "res_1_oi": 1000, "res_2": 1020, "res_2_oi": 1000,
+                             "sup_1": 1000, "sup_1_oi": 1000, "sup_2": 980, "sup_2_oi": 1000},
+        )
+        self.assertIn("รอเก็บเพิ่ม (n=8/20d)", msg_small)
+        self.assertIn("RR ต่ำกว่าเกณฑ์·หักค่าคอมไม่คุ้ม", msg_small)
 
 
 if __name__ == "__main__":
