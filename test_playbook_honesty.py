@@ -405,7 +405,7 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
                              "sup_1": 1000, "sup_1_oi": 1000, "sup_2": 980, "sup_2_oi": 1000},
         )
         self.assertIn("รอเก็บเพิ่ม (n=8/20d)", msg_small)
-        self.assertIn("RR ต่ำกว่าเกณฑ์·หักค่าคอมไม่คุ้ม", msg_small)
+        self.assertIn("RR ต่ำกว่าเกณฑ์ · หักค่าคอมไม่คุ้ม", msg_small)
 
 
 if __name__ == "__main__":

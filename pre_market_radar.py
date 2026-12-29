@@ -2424,7 +2424,7 @@ def _render_series_block(
             elif is_half:
                 flags.append("ครึ่งไม้")
             if low_rr:
-                flags.append("⚠️ ไม่คุ้มเสี่ยง · RR ต่ำกว่าเกณฑ์·หักค่าคอมไม่คุ้ม")
+                flags.append("⚠️ ไม่คุ้มเสี่ยง · RR ต่ำกว่าเกณฑ์ · หักค่าคอมไม่คุ้ม")
             flag_str = f" ({' · '.join(flags)})" if flags else ""
             return f"  {label} {lo:.1f}–{hi:.1f} | SL {sl_op}{stop:.0f} | TP {tp_text} | RR {rr_text}{flag_str}"
 
@@ -4564,7 +4564,15 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
             # S5: --test ต้องเป็น smoke test จริง ไม่ใช่แค่พิมพ์ demo
             # ตรวจว่าผลลัพธ์ที่ประกอบขึ้นมีส่วนสำคัญครบ ถ้าไม่ครบให้ fail (exit 1)
             # เพื่อให้ job ใน CI จับ regression ของ formatter ได้
-            required_sections = ["สรุปแผนเทรด", "จุดสมดุลออปชัน", "ตัดขาดทุน"]
+            required_sections = [
+                "🟢 Long",
+                "🔴 Short",
+                "⛔ งดเทรด ถ้า:",
+                "🛑 เลิกสวน ถ้า:",
+                "GFlip",
+                "Opt",
+                "ดูกราฟ Dashboard",
+            ]
             missing = [sec for sec in required_sections if sec.lower() not in telegram_text.lower()]
             if missing:
                 print(f"[TEST] FAILED: telegram output missing sections: {missing}")
