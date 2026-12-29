@@ -10,6 +10,15 @@ import pre_market_radar as pmr
 
 
 class TestDashboardLayout(unittest.TestCase):
+    @staticmethod
+    def _count_rendered_plotly_plots(html: str) -> int:
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, flags=re.DOTALL)
+        return sum(
+            len(re.findall(r"Plotly\.newPlot\(", script))
+            for script in scripts
+            if "window.PLOTLYENV" in script
+        )
+
     def setUp(self):
         self.trade_date = "2099-12-31"
         self.res_df = pd.DataFrame([
@@ -86,7 +95,7 @@ class TestDashboardLayout(unittest.TestCase):
         # 5 separate chart cards & 5 separate takeaways boxes
         self.assertEqual(re.findall(r'id="chart-card-(\d+)"', html), ["1", "2", "3", "4", "5"])
         self.assertEqual(re.findall(r'data-chart="(\d+)"', html), ["1", "2", "3", "4", "5"])
-        self.assertEqual(len(re.findall(r"Plotly\.newPlot\(", html)), 5)
+        self.assertEqual(self._count_rendered_plotly_plots(html), 5)
 
         # Grounded data checks in observation boxes
         self.assertIn("921.0", html)
@@ -238,7 +247,7 @@ class TestDashboardLayout(unittest.TestCase):
         c4_section = html.split('id="chart-card-4"', 1)[1].split('id="chart-card-5"', 1)[0]
         self.assertNotIn("dual-series-grid", c4_section)
         # 7 Plotly plots total (Charts 1, 2, 4 + front/next for Charts 3 & 5)
-        self.assertEqual(len(re.findall(r"Plotly\.newPlot\(", html)), 7)
+        self.assertEqual(self._count_rendered_plotly_plots(html), 7)
         # Merged wall label in next_series Chart 3/5 (Plotly JSON escapes '/' as '\u002f')
         html_norm = html.replace(r"\u002f", "/")
         self.assertIn("C/P Wall: 1000", html_norm)
