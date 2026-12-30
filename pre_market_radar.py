@@ -940,7 +940,7 @@ def analyze_foreign_footprint(
             sql_fb = """
             SELECT trade_date, settlement_price, oi 
             FROM eod_futures_series 
-            WHERE series LIKE 'S50%' AND trade_date >= ? AND trade_date <= ? AND settlement_price IS NOT NULL 
+            WHERE series >= 'S50' AND series < 'S51' AND trade_date >= ? AND trade_date <= ? AND settlement_price IS NOT NULL 
             ORDER BY trade_date DESC, oi DESC 
             LIMIT ?;
             """

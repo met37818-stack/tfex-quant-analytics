@@ -230,7 +230,7 @@ def load_from_db(
         """
         SELECT trade_date, series, open, high, low, close, settlement_price, volume, oi
         FROM eod_futures_series
-        WHERE series LIKE 'S50%' AND trade_date >= ?
+        WHERE series >= 'S50' AND series < 'S51' AND trade_date >= ?
         ORDER BY trade_date ASC;
         """,
         [min_dt],
