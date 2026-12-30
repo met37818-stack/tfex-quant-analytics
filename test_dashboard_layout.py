@@ -823,9 +823,17 @@ class TestDashboardLayout(unittest.TestCase):
             self.assertIn('class="exec-leg exec-leg-short"', hs)
             self.assertIn('class="exec-guard-bar"', hs)
             self.assertIn('class="exec-dq-bar"', hs)
-            self.assertIn("End-of-Series Validation (S50Z26 [fixture], n=62, 2026-10-01..2026-12-29)", hs)
-            self.assertIn("CW rev <code>66.7%</code> (t=12)", hs)
-            self.assertIn("MP rev <code>70.0%</code> (t=10)", hs)
+            # VP 0/5 appears in top bar only — not duplicated inside exec-dq-bar
+            es_sec = hs.split('id="exec-summary-card"', 1)[1].split('id="chart-card-1"', 1)[0]
+            self.assertIn("VP 0/5", hs.split('id="exec-summary-card"', 1)[0])
+            self.assertNotIn("VP 0/5", es_sec)
+            self.assertIn("ข้อมูลย้อนหลังซีรีส์ S50Z26", es_sec)
+            self.assertIn("ชุดข้อมูลทดสอบ (62 วัน)", es_sec)
+            self.assertNotIn("CW rev", es_sec)
+            self.assertNotIn("MP rev", es_sec)
+            self.assertIn("จุดเปลี่ยนเกม", es_sec)
+            self.assertIn("กำแพง OI", es_sec)
+            self.assertIn("vs แกว่งจริง", es_sec)
 
             # Dual-series mode with S50M27 metrics & tactical levels
             m27_res = pd.DataFrame([
@@ -950,21 +958,44 @@ class TestDashboardLayout(unittest.TestCase):
             arch_idx = html.index('id="validation-archive-card"')
             self.assertGreater(arch_idx, c5_idx)
             self.assertIn('<details class="archive-details" id="validation-archive">', html)
-            self.assertIn("6. Series Validation Archive", html)
-            self.assertIn("3 series · Latest: S50H27", html)
+            self.assertIn("6. Series Validation Archive (สรุปย้อนหลังรายซีรีส์)", html)
+            self.assertIn("3 ซีรีส์ · ล่าสุด: S50H27", html)
+
+            # Plain-Thai table headers
+            arch_sec = html[arch_idx:]
+            for th in (
+                "<th>ซีรีส์</th>",
+                "<th>จำนวนวัน</th>",
+                "<th>ช่วงวันที่</th>",
+                "<th>วันเปลี่ยนซีรีส์</th>",
+                "<th>จุดเปลี่ยนเกม vs จุดดึงราคา</th>",
+                "<th>แตะแล้วเด้ง / ทะลุ</th>",
+                "<th>ความน่าเชื่อถือ</th>",
+            ):
+                self.assertIn(th, arch_sec)
 
             # Table row ordering: S50H27 before S50Z26 before S50U26
-            arch_sec = html[arch_idx:]
             self.assertLess(arch_sec.index("<td><strong>S50H27</strong></td>"), arch_sec.index("<td><strong>S50Z26</strong></td>"))
             self.assertLess(arch_sec.index("<td><strong>S50Z26</strong></td>"), arch_sec.index("<td><strong>S50U26</strong></td>"))
 
-            # Confidence badges & fixture warning
-            self.assertIn("Low-n / Caution", arch_sec)
-            self.assertIn("Live · n≥40", arch_sec)
-            self.assertIn("Fixture / Synthetic", arch_sec)
-            self.assertIn("พบข้อมูล Fixture/Synthetic", arch_sec)
-            # Executive Summary note picks latest live report (S50H27), never fixture
-            self.assertIn("End-of-Series Validation (S50H27, n=28", html)
+            # Plain-Thai confidence badges, row hint & fixture warning
+            self.assertIn("ข้อมูลน้อย / ระวัง", arch_sec)
+            self.assertIn("ข้อมูลจริง · ≥40 วัน", arch_sec)
+            self.assertIn("ข้อมูลจำลอง (ทดสอบ)", arch_sec)
+            self.assertIn("พบข้อมูลทดสอบ (Fixture)", arch_sec)
+            self.assertIn("แตะน้อยเกินจะเชื่อเป็นกำแพงแข็ง", arch_sec)
+
+            # Collapsed glossary <details> (no open attribute)
+            self.assertIn('<details class="archive-glossary" id="archive-glossary">', arch_sec)
+            self.assertIn("ดูคำอธิบายศัพท์สถิติ", arch_sec)
+            self.assertIn("Pearson correlation", arch_sec)
+            self.assertIn("Spearman rank correlation", arch_sec)
+
+            # Executive Summary note picks latest live report (S50H27) with plain-Thai small-n warning
+            es_sec = html.split('id="exec-summary-card"', 1)[1].split('id="chart-card-1"', 1)[0]
+            self.assertIn("ข้อมูลย้อนหลังซีรีส์ S50H27", es_sec)
+            self.assertIn("ข้อมูลยังน้อย (28 วัน &lt; 40 วัน)", es_sec)
+            self.assertNotIn("GF rev", es_sec)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

@@ -4303,17 +4303,17 @@ def build_interactive_dashboard(
         _es_g_pos = _es_g_gap >= 0
         _es_g_cls = "exec-pos" if _es_g_pos else "exec-neg"
         _es_g_lbl = "Positive Gamma" if _es_g_pos else "Negative Gamma"
-        _es_g_hint = "แกว่งในกรอบ" if _es_g_pos else "ตามเทรนด์"
+        _es_g_hint = "แกว่งในกรอบ" if _es_g_pos else "วิ่งตามเทรนด์"
         _es_k3_main = f'<span class="{_es_g_cls}">{_es_g_lbl}</span> <span class="exec-muted">({_es_g_hint})</span>'
-        _es_k3_flip = f"Flip <code>{float(gamma_flip_cum):.1f}</code>"
+        _es_k3_flip = f"จุดเปลี่ยนเกม <code>{float(gamma_flip_cum):.1f}</code>"
     else:
         _es_k3_main = '<span class="exec-muted">Gamma Flip n/a</span>'
-        _es_k3_flip = "Flip <code>n/a</code>"
+        _es_k3_flip = "จุดเปลี่ยนเกม <code>n/a</code>"
     _es_opt_txt = _format_opt_wall_summary(call_wall, put_wall, max_pain)
-    _es_k3_sub = f"{_es_k3_flip} · Wall (OI) <code>{_esc_html(_es_opt_txt)}</code>"
+    _es_k3_sub = f"{_es_k3_flip} · กำแพง OI <code>{_esc_html(_es_opt_txt)}</code>"
     if _es_has_dual:
         _n_gf_es = next_series_metrics.get("gamma_flip_val")
-        _n_gf_txt = f"Flip {float(_n_gf_es):.1f}" if (_n_gf_es is not None and math.isfinite(float(_n_gf_es))) else "Flip n/a"
+        _n_gf_txt = f"จุดเปลี่ยนเกม {float(_n_gf_es):.1f}" if (_n_gf_es is not None and math.isfinite(float(_n_gf_es))) else "จุดเปลี่ยนเกม n/a"
         _n_opt_es = _format_opt_wall_summary(
             next_series_metrics.get("call_wall"),
             next_series_metrics.get("put_wall"),
@@ -4332,12 +4332,12 @@ def build_interactive_dashboard(
         _es_rv_val = _es_rv_pts[-1] if _es_rv_pts else None
         _es_rv_cov = f"{len(_es_rv_pts)}/{len(vol_time_series)}d"
     _es_k4_main = (
-        f"IV <code>{_es_iv_val:.1f}%</code> <span class=\"exec-muted\">vs RV "
+        f"IV <code>{_es_iv_val:.1f}%</code> <span class=\"exec-muted\">vs แกว่งจริง "
         + (f"{_es_rv_val:.1f}% ({_es_rv_cov})</span>" if _es_rv_val is not None else f"n/a ({_es_rv_cov or '0d'})</span>")
         if _es_iv_val is not None
         else '<span class="exec-muted">IV / RV n/a</span>'
     )
-    _es_sk_txt = "Skew n/a"
+    _es_sk_txt = "ยังไม่มีข้อมูลความเอียงราคา (Skew)"
     if not c_front.empty and not p_front.empty:
         _es_otm_p = p_front[p_front["strike"] < futures_ref]
         _es_otm_c = c_front[c_front["strike"] > futures_ref]
@@ -4345,11 +4345,11 @@ def build_interactive_dashboard(
         _es_avg_c = float(_es_otm_c["iv"].mean() * 100.0) if not _es_otm_c.empty else float(c_front["iv"].mean() * 100.0)
         _es_sk = _es_avg_p - _es_avg_c
         if _es_sk > 1.0:
-            _es_sk_txt = f"Skew: Put แพงกว่า <code>+{abs(_es_sk):.2f}%</code>"
+            _es_sk_txt = f"ประกันขาลงแพงกว่า (Put แพง <code>+{abs(_es_sk):.2f}%</code>)"
         elif _es_sk < -1.0:
-            _es_sk_txt = f"Skew: Call แพงกว่า <code>+{abs(_es_sk):.2f}%</code>"
+            _es_sk_txt = f"เก็งขาขึ้นแพงกว่า (Call แพง <code>+{abs(_es_sk):.2f}%</code>)"
         else:
-            _es_sk_txt = f"Skew สมดุล (<code>{_es_sk:+.2f}%</code>)"
+            _es_sk_txt = f"ความเสี่ยงสองฝั่งสมดุล (Skew <code>{_es_sk:+.2f}%</code>)"
     _es_k4_sub = _es_sk_txt
     if _es_has_dual and not c_next.empty:
         _n_atm_row = c_next.iloc[(c_next["strike"] - n_term_ref).abs().argsort()[:1]].iloc[0]
@@ -4427,18 +4427,13 @@ def build_interactive_dashboard(
         )
         _es_next_play_html = f'<div class="exec-playbook-row exec-playbook-next">{_nl}{_ns}</div>'
 
-    # Slim bottom data-quality bar (no orphaned 5th card)
+    # Slim bottom data-quality bar — deduplicate warnings already shown in the top badge bar
     _es_warns: List[str] = []
-    if is_stale_eod:
-        _es_warns.append(f"EOD เก่า ({_esc_html(trade_date)})")
-    if ro_warn:
-        _es_warns.append("ช่วง Rollover")
+    _top_has_iv_drop = (not missing_dq) and total_iv_dropped > 0
     if missing_dq:
-        _es_warns.append("ขาด: " + _esc_html(" · ".join(missing_dq)))
-    if total_iv_dropped > 0:
+        _es_warns.append("ข้อมูลบางส่วนยังไม่ครบ (ดูป้ายแจ้งเตือนด้านบน) · ควรใช้ความระมัดระวัง")
+    if total_iv_dropped > 0 and not _top_has_iv_drop:
         _es_warns.append(f"ตัด IV สภาพคล่องต่ำ {total_iv_dropped} จุด")
-    if (not _es_has_dual) and _next_pending_note:
-        _es_warns.append(_esc_html(_next_pending_note))
     _es_dq_html = (
         f'<div class="exec-dq-bar">⚠️ <strong>หมายเหตุข้อมูล:</strong> {" | ".join(_es_warns)}</div>'
         if _es_warns
@@ -4456,7 +4451,7 @@ def build_interactive_dashboard(
             _archive_reports.append(validation_report)
     _archive_reports.sort(key=_validation_report_sort_key, reverse=True)
 
-    # Optional offline End-of-Series Validation note (loaded from --report-json, zero Turso queries)
+    # Optional offline End-of-Series Validation note (plain-Thai takeaway; raw details live in Section 6)
     _es_val_html = ""
     _es_primary_vr = validation_report
     if _es_primary_vr is None and _archive_reports:
@@ -4467,19 +4462,23 @@ def build_interactive_dashboard(
         _vr = _es_primary_vr["results"]
         _vr_ser = _esc_html(_es_primary_vr.get("series") or "ALL")
         _vr_n = int(_vr.get("n_sessions") or 0)
-        _vr_dr = _vr.get("date_range") or []
-        _vr_date_txt = f"{_esc_html(_vr_dr[0])}..{_esc_html(_vr_dr[1])}" if len(_vr_dr) == 2 else _esc_html(_es_primary_vr.get("generated_at_bkk") or "n/a")
-        _vr_eff = _vr.get("effectiveness") or {}
-        _vr_parts: List[str] = []
-        for _k, _lbl in (("call_wall", "CW"), ("put_wall", "PW"), ("gamma_flip", "GF"), ("max_pain", "MP")):
-            _info = _vr_eff.get(_k) or {}
-            if _info.get("reversal_rate_pct") is not None:
-                _vr_parts.append(f"{_lbl} rev <code>{_info['reversal_rate_pct']}%</code> (t={_info.get('touched', 0)})")
-        _vr_detail = " · ".join(_vr_parts) if _vr_parts else "ไม่มีข้อมูล touch/reversal"
-        _vr_src = " [fixture]" if _is_fixture_report(_es_primary_vr) else ""
+        if _is_fixture_report(_es_primary_vr):
+            _vr_takeaway = (
+                f"ชุดข้อมูลทดสอบ ({_vr_n} วัน) — ใช้ตรวจระบบเท่านั้น ไม่ใช่ผลสถิติตลาดจริง"
+            )
+        elif _vr_n < 40:
+            _vr_takeaway = (
+                f"ใช้อ้างอิงคร่าวๆ เท่านั้น · ข้อมูลยังน้อย ({_vr_n} วัน &lt; 40 วัน) "
+                f"อย่าเพิ่งเชื่อแนวระดับอัตโนมัติเป็นกำแพงแข็ง (ดูสรุปในข้อ 6 ด้านล่าง)"
+            )
+        else:
+            _vr_takeaway = (
+                f"เก็บไว้เป็นบริบทอ้างอิงเท่านั้น ({_vr_n} วัน) — "
+                f"พฤติกรรมอดีตไม่การันตีผลลัพธ์ในซีรีส์ปัจจุบัน (ดูสรุปในข้อ 6 ด้านล่าง)"
+            )
         _es_val_html = (
-            f'<div class="exec-val-note">📊 <strong>End-of-Series Validation ({_vr_ser}{_vr_src}, '
-            f'n={_vr_n}, {_vr_date_txt}):</strong> {_vr_detail}</div>'
+            f'<div class="exec-val-note">📊 <strong>ข้อมูลย้อนหลังซีรีส์ {_vr_ser}:</strong> '
+            f'{_vr_takeaway}</div>'
         )
 
     # 6. Collapsible Series Validation Archive (strictly after Chart 5, collapsed by default)
@@ -4494,21 +4493,40 @@ def build_interactive_dashboard(
             _dr = _res.get("date_range") or []
             _dr_txt = f"{_esc_html(_dr[0])} → {_esc_html(_dr[1])}" if len(_dr) >= 2 else "n/a"
             _roll_d = (_res.get("rollover_split") or {}).get("rollover")
-            _roll_txt = f"{int(_roll_d)}d" if _roll_d is not None else "n/a"
+            _roll_txt = f"{int(_roll_d)} วัน" if _roll_d is not None else "n/a"
             _gf_mp = (_res.get("correlations") or {}).get("gamma_flip vs max_pain") or {}
-            _gf_mp_r = f"{float(_gf_mp['pearson_r']):+.3f}" if _gf_mp.get("pearson_r") is not None else "n/a"
+            _gf_mp_r_val = _gf_mp.get("pearson_r")
+            _gf_mp_r = f"{float(_gf_mp_r_val):+.3f}" if _gf_mp_r_val is not None else "n/a"
             _gf_eff = (_res.get("effectiveness") or {}).get("gamma_flip") or {}
-            _gf_rev = f"{_gf_eff['reversal_rate_pct']}%" if _gf_eff.get("reversal_rate_pct") is not None else "n/a"
-            _gf_brk = f"{_gf_eff['breakout_rate_pct']}%" if _gf_eff.get("breakout_rate_pct") is not None else "n/a"
+            _gf_rev_val = _gf_eff.get("reversal_rate_pct")
+            _gf_brk_val = _gf_eff.get("breakout_rate_pct")
+            _gf_rev = f"{_gf_rev_val}%" if _gf_rev_val is not None else "n/a"
+            _gf_brk = f"{_gf_brk_val}%" if _gf_brk_val is not None else "n/a"
             _gf_t = int(_gf_eff.get("touched") or 0)
             _is_fix = _is_fixture_report(_rep)
             if _is_fix:
                 _has_any_fixture = True
-                _badge = '<span class="arch-badge arch-badge-fix">Fixture / Synthetic</span>'
-            elif _n < 40:
-                _badge = '<span class="arch-badge arch-badge-warn">Low-n / Caution</span>'
+                _badge = '<span class="arch-badge arch-badge-fix">ข้อมูลจำลอง (ทดสอบ)</span>'
+                _row_hint = "ข้อมูลจำลองสำหรับทดสอบระบบ ไม่ใช้ตัดสินใจเทรด"
             else:
-                _badge = '<span class="arch-badge arch-badge-ok">Live · n≥40</span>'
+                if _n < 40:
+                    _badge = '<span class="arch-badge arch-badge-warn">ข้อมูลน้อย / ระวัง</span>'
+                else:
+                    _badge = '<span class="arch-badge arch-badge-ok">ข้อมูลจริง · ≥40 วัน</span>'
+                if _gf_t == 0 or _gf_rev_val is None or _gf_brk_val is None:
+                    _row_hint = "ยังไม่เคยแตะจุดเปลี่ยนเกมในซีรีส์นี้"
+                else:
+                    _diff_rb = float(_gf_rev_val) - float(_gf_brk_val)
+                    if abs(_diff_rb) <= 15.0:
+                        _tend = "เด้ง/ทะลุพอๆ กัน (เหมือนโยนเหรียญ)"
+                    elif _diff_rb > 0:
+                        _tend = "แตะแล้วเอนเอียงไปทางเด้ง"
+                    else:
+                        _tend = "แตะแล้วเอนเอียงไปทางทะลุ"
+                    if _gf_t < 15:
+                        _row_hint = f"{_tend} · แตะน้อยเกินจะเชื่อเป็นกำแพงแข็ง"
+                    else:
+                        _row_hint = _tend
             _arch_rows.append(
                 f"<tr>"
                 f"<td><strong>{_ser}</strong></td>"
@@ -4516,15 +4534,16 @@ def build_interactive_dashboard(
                 f"<td>{_dr_txt}</td>"
                 f"<td>{_roll_txt}</td>"
                 f"<td><code>{_gf_mp_r}</code></td>"
-                f"<td>{_gf_rev} / {_gf_brk} <span class=\"exec-muted\">(t={_gf_t})</span></td>"
+                f"<td>{_gf_rev} / {_gf_brk} <span class=\"exec-muted\">(แตะ {_gf_t} ครั้ง)</span>"
+                f"<div class=\"archive-row-hint\">{_esc_html(_row_hint)}</div></td>"
                 f"<td>{_badge}</td>"
                 f"</tr>"
             )
         _latest_rep = _archive_reports[0]
         _latest_ser = _esc_html(_latest_rep.get("series") or "ALL")
-        _latest_tag = " [Fixture]" if _is_fixture_report(_latest_rep) else ""
+        _latest_tag = " [ทดสอบ]" if _is_fixture_report(_latest_rep) else ""
         _fix_warn_txt = (
-            " · <strong>พบข้อมูล Fixture/Synthetic</strong> (ใช้ตรวจระบบเท่านั้น ไม่ใช่ผลสถิติตลาดจริง)"
+            " · <strong>พบข้อมูลทดสอบ (Fixture)</strong> ใช้ตรวจระบบเท่านั้น ไม่ใช่ผลสถิติตลาดจริง"
             if _has_any_fixture
             else ""
         )
@@ -4532,21 +4551,21 @@ def build_interactive_dashboard(
         <section class="archive-card" id="validation-archive-card">
             <details class="archive-details" id="validation-archive">
                 <summary class="archive-summary">
-                    <span>6. Series Validation Archive</span>
-                    <span class="archive-summary-meta">{len(_archive_reports)} series · Latest: {_latest_ser}{_latest_tag}</span>
+                    <span>6. Series Validation Archive (สรุปย้อนหลังรายซีรีส์)</span>
+                    <span class="archive-summary-meta">{len(_archive_reports)} ซีรีส์ · ล่าสุด: {_latest_ser}{_latest_tag}</span>
                 </summary>
                 <div class="archive-body">
                     <div class="archive-table-wrap">
                         <table class="archive-table">
                             <thead>
                                 <tr>
-                                    <th>Series</th>
-                                    <th>n_sessions</th>
-                                    <th>Date Range</th>
-                                    <th>Rollover days</th>
-                                    <th>GF↔MP r</th>
-                                    <th>GF Rev / Brk</th>
-                                    <th>Confidence</th>
+                                    <th>ซีรีส์</th>
+                                    <th>จำนวนวัน</th>
+                                    <th>ช่วงวันที่</th>
+                                    <th>วันเปลี่ยนซีรีส์</th>
+                                    <th>จุดเปลี่ยนเกม vs จุดดึงราคา</th>
+                                    <th>แตะแล้วเด้ง / ทะลุ</th>
+                                    <th>ความน่าเชื่อถือ</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -4555,9 +4574,19 @@ def build_interactive_dashboard(
                         </table>
                     </div>
                     <p class="archive-note">
-                        <strong>หมายเหตุการตีความ:</strong> ค่าสหสัมพันธ์ (<code>GF↔MP r</code>) และอัตราการกลับตัว/เบรกเอาท์ (<code>GF Rev / Brk</code>)
-                        เป็นสถิติย้อนหลังของซีรีส์ที่ปิดไปแล้วเพื่อตรวจสอบความสอดคล้องของระดับราคา ไม่ใช่การรับประกันผลลัพธ์สำหรับซีรีส์ปัจจุบัน{_fix_warn_txt}
+                        <strong>วิธีอ่านง่ายๆ:</strong> ข้อมูลด้านบนเป็นสรุปย้อนหลังของซีรีส์ที่ปิดไปแล้วเพื่อเช็กว่าจุดเปลี่ยนเกมและจุดดึงราคาทำงานสอดคล้องกันแค่ไหน
+                        ไม่ใช่การรับประกันว่าซีรีส์ปัจจุบันจะเกิดผลเหมือนเดิม หาก <em>จำนวนวัน &lt; 40</em> หรือแตะระดับน้อยครั้ง ควรใช้เป็นข้อมูลประกอบเท่านั้น{_fix_warn_txt}
                     </p>
+                    <details class="archive-glossary" id="archive-glossary">
+                        <summary class="archive-glossary-summary">ดูคำอธิบายศัพท์สถิติ</summary>
+                        <ul class="archive-glossary-list">
+                            <li><strong><code>r</code> (Pearson correlation):</strong> ค่าวัดว่าตัวเลขสองชุดขยับไปทางเดียวกันแค่ไหน (ใกล้ +1 ไปทางเดียวกัน, ใกล้ 0 ไม่เกี่ยวกัน, ใกล้ -1 สวนทางกัน)</li>
+                            <li><strong><code>rho</code> (Spearman rank correlation):</strong> คล้ายค่า <code>r</code> แต่ดูจากการเรียงลำดับมาก-น้อย ช่วยลดผลกระทบจากวันที่ราคาแกว่งแรงผิดปกติ</li>
+                            <li><strong><code>t</code> (จำนวนครั้งที่แตะ):</strong> จำนวนวันที่ราคาขยับเข้าไปแตะระดับนั้นจริง ถ้าแตะน้อยกว่า 15 ครั้งถือว่าตัวอย่างน้อยเกินไป</li>
+                            <li><strong><code>n</code> (จำนวนวัน):</strong> จำนวนวันซื้อขายที่ใช้คำนวณ ถ้าน้อยกว่า 40 วันถือว่าข้อมูลยังน้อย ควรระวังในการนำไปสรุป</li>
+                            <li><strong>วันเปลี่ยนซีรีส์ (Rollover days):</strong> ช่วงใกล้วันหมดอายุที่นักลงทุนย้ายสัญญาจากซีรีส์เก่าไปซีรีส์ใหม่ ทำให้ราคาและปริมาณซื้อขายอาจผันผวนกว่าปกติ</li>
+                        </ul>
+                    </details>
                 </div>
             </details>
         </section>"""
@@ -5082,6 +5111,36 @@ def build_interactive_dashboard(
             font-size: 0.79rem;
             color: #94A3B8;
             line-height: 1.5;
+        }}
+        .archive-row-hint {{
+            margin-top: 3px;
+            font-size: 0.74rem;
+            color: #94A3B8;
+            line-height: 1.35;
+        }}
+        .archive-glossary {{
+            margin-top: 10px;
+            border: 1px solid #26354A;
+            border-radius: 8px;
+            background-color: #0F172A;
+            padding: 6px 10px;
+        }}
+        .archive-glossary-summary {{
+            cursor: pointer;
+            font-size: 0.79rem;
+            color: #7DD3FC;
+            font-weight: 600;
+            user-select: none;
+        }}
+        .archive-glossary-list {{
+            margin: 8px 0 2px;
+            padding-left: 18px;
+            font-size: 0.78rem;
+            color: #CBD5E1;
+            line-height: 1.55;
+        }}
+        .archive-glossary-list li {{
+            margin-bottom: 4px;
         }}
         .chart-card {{
             background-color: #162030;
