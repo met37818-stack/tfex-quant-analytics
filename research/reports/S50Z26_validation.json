@@ -1,0 +1,163 @@
+{
+  "series": "S50Z26",
+  "generated_at_bkk": "2026-12-30 08:43:46",
+  "source": "turso",
+  "results": {
+    "n_sessions": 26,
+    "date_range": [
+      "2026-11-13",
+      "2026-12-29"
+    ],
+    "rollover_split": {
+      "rollover": 4,
+      "non_rollover": 22
+    },
+    "correlations": {
+      "call_wall vs put_wall": {
+        "n": 26,
+        "pearson_r": 0.016,
+        "spearman_rho": 0.014
+      },
+      "call_wall vs gamma_flip": {
+        "n": 26,
+        "pearson_r": 0.467,
+        "spearman_rho": 0.4619
+      },
+      "call_wall vs max_pain": {
+        "n": 26,
+        "pearson_r": 0.4273,
+        "spearman_rho": 0.5231
+      },
+      "put_wall vs gamma_flip": {
+        "n": 26,
+        "pearson_r": -0.0779,
+        "spearman_rho": 0.1944
+      },
+      "put_wall vs max_pain": {
+        "n": 26,
+        "pearson_r": 0.015,
+        "spearman_rho": 0.1757
+      },
+      "gamma_flip vs max_pain": {
+        "n": 26,
+        "pearson_r": 0.8159,
+        "spearman_rho": 0.7815
+      }
+    },
+    "by_dte": {
+      "0-10d": {
+        "n": 7,
+        "cw_vs_gf": {
+          "n": 7,
+          "pearson_r": 0.9192,
+          "spearman_rho": 0.7906
+        },
+        "cw_vs_mp": {
+          "n": 7,
+          "pearson_r": 0.7303,
+          "spearman_rho": 0.7303
+        },
+        "pw_vs_mp": {
+          "n": 7,
+          "pearson_r": 0.0189,
+          "spearman_rho": 0.2269
+        }
+      },
+      "11-30d": {
+        "n": 12,
+        "cw_vs_gf": {
+          "n": 12,
+          "pearson_r": null,
+          "spearman_rho": null
+        },
+        "cw_vs_mp": {
+          "n": 12,
+          "pearson_r": null,
+          "spearman_rho": null
+        },
+        "pw_vs_mp": {
+          "n": 12,
+          "pearson_r": null,
+          "spearman_rho": null
+        }
+      },
+      "31-90d": {
+        "n": 7,
+        "cw_vs_gf": {
+          "n": 7,
+          "pearson_r": null,
+          "spearman_rho": null
+        },
+        "cw_vs_mp": {
+          "n": 7,
+          "pearson_r": null,
+          "spearman_rho": null
+        },
+        "pw_vs_mp": {
+          "n": 7,
+          "pearson_r": null,
+          "spearman_rho": null
+        }
+      }
+    },
+    "effectiveness": {
+      "call_wall": {
+        "n": 25,
+        "touched": 1,
+        "reversal_rate_pct": 100.0,
+        "breakout_rate_pct": 0.0
+      },
+      "put_wall": {
+        "n": 25,
+        "touched": 2,
+        "reversal_rate_pct": 50.0,
+        "breakout_rate_pct": 0.0
+      },
+      "gamma_flip": {
+        "n": 25,
+        "touched": 11,
+        "reversal_rate_pct": 45.5,
+        "breakout_rate_pct": 36.4
+      },
+      "max_pain": {
+        "n": 25,
+        "touched": 5,
+        "reversal_rate_pct": 60.0,
+        "breakout_rate_pct": 40.0
+      }
+    },
+    "by_gamma_regime": {
+      "positive": {
+        "n": 5,
+        "call_wall": {
+          "n": 4,
+          "touched": 1,
+          "reversal_rate_pct": 100.0,
+          "breakout_rate_pct": 0.0
+        },
+        "put_wall": {
+          "n": 4,
+          "touched": 2,
+          "reversal_rate_pct": 50.0,
+          "breakout_rate_pct": 0.0
+        }
+      },
+      "negative": {
+        "n": 21,
+        "call_wall": {
+          "n": 21,
+          "touched": 0,
+          "reversal_rate_pct": null,
+          "breakout_rate_pct": null
+        },
+        "put_wall": {
+          "n": 21,
+          "touched": 0,
+          "reversal_rate_pct": null,
+          "breakout_rate_pct": null
+        }
+      }
+    }
+  },
+  "warnings": []
+}
