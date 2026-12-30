@@ -453,10 +453,14 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
         self.assertIn("เปลี่ยนแรง/วันเปลี่ยนซีรีส์", msg)
         # Incomplete VP flagged explicitly
         self.assertIn("⚠️ VP (0/5 วันครบแท่ง, แท่งบาง 20 วัน): n/a", msg)
-        # SL <990 vs regime flip <978.0 clearly distinguished + exact RR ratios
+        # SL <990 vs regime flip <978.0 clearly distinguished + widened entry zone & recomputed RR
+        self.assertIn("1000.0–1002.6", msg)
+        self.assertNotIn("1000.0–1001.0", msg)
         self.assertIn("SL &lt;990", msg)
         self.assertIn("ปิด &lt;978.0 (SL ไม้ ≠ เปลี่ยนโหมดตลาด)", msg)
-        self.assertIn("RR 1:1.6 / 1:2.0", msg)
+        self.assertEqual(pmr._net_rr(1020.0, 1002.6, 990.0, side="long"), "1:1.3")
+        self.assertEqual(pmr._net_rr(1025.0, 1002.6, 990.0, side="long"), "1:1.7")
+        self.assertIn("RR 1:1.3 / 1:1.7", msg)
 
         # No qualified RV at all -> never print 2.8%, flag partial bar count explicitly
         msg_no_qual = _playbook(
@@ -466,7 +470,7 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
         self.assertNotIn("RV 2.8%", msg_no_qual)
         self.assertIn("RV n/a · แท่งบาง 120/310", msg_no_qual)
 
-        # HTML Executive Summary agrees on qualified RV 9.9%
+        # HTML Executive Summary agrees on qualified RV 9.9%, entry zone 1000.0–1002.6, and RR 1:1.3 / 1:1.7
         res_df = pd.DataFrame([
             {"strike": 990.0, "call_oi": 100, "put_oi": 500, "iv": 0.12, "gamma": 0.002,
              "call_gex_mb": 0.2, "put_gex_mb": -0.5, "net_gex_mb": -0.3, "cum_gex": -0.3},
@@ -486,6 +490,9 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
             iv_df_front=pd.DataFrame([{"strike": 1000.0, "option_type": "C", "iv": 0.117, "oi": 200}]),
             iv_df_next=pd.DataFrame(),
             foreign_regime="Short Covering",
+            upper_1sd=1015.8,
+            lower_1sd=1001.0,
+            tactical_levels={"sup_2": 990.0, "sup_1": 1000.0, "res_1": 1020.0, "res_2": 1030.0},
             vol_time_series=vol_ts,
             write_public_index=False,
         )
@@ -494,9 +501,23 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
                 html_out = f.read()
             self.assertIn("IV <code>11.7%</code>", html_out)
             self.assertIn("vs แกว่งจริง 9.9% (1/2d)", html_out)
+            self.assertIn("1000.0–1002.6", html_out)
+            self.assertIn("1:1.3 / 1:1.7", html_out)
         finally:
             if os.path.exists(html_path):
                 os.remove(html_path)
+
+    def test_min_entry_zone_width_and_rr_recompute(self):
+        # S50H27 narrow Long zone (1.0 pt -> 2.6 pts at 1-SD 7.4)
+        self.assertEqual(pmr._compute_entry_zone(1001.0, 1000.0, "long", 7.4), (1000.0, 1002.6))
+        # Narrow Short zone expands downward from upper anchor
+        self.assertEqual(pmr._compute_entry_zone(1020.0, 1020.5, "short", 7.4), (1017.9, 1020.5))
+        # Already-wide zone stays untouched
+        self.assertEqual(pmr._compute_entry_zone(993.6, 1000.0, "long", 7.0), (993.6, 1000.0))
+        # Low-vol floor (2.0 pts) and high-vol cap (5.0 pts)
+        self.assertEqual(pmr._compute_entry_zone(1000.0, 1000.0, "long", 3.0), (1000.0, 1002.0))
+        self.assertEqual(pmr._compute_entry_zone(1000.0, 1000.0, "long", None), (1000.0, 1002.0))
+        self.assertEqual(pmr._compute_entry_zone(1000.0, 1001.0, "long", 25.0), (1000.0, 1005.0))
 
 
 if __name__ == "__main__":

@@ -2264,6 +2264,41 @@ def _net_rr(
     return f"1:{net_reward / net_risk:.1f}"
 
 
+# Minimum trader-usable entry zone width tied to 1-SD expected move (prevents 1.0-pt slivers).
+ENTRY_ZONE_MIN_WIDTH_PTS = 2.0
+ENTRY_ZONE_1SD_FRAC = 0.35
+ENTRY_ZONE_MAX_MIN_WIDTH_PTS = 5.0
+
+
+def _compute_entry_zone(
+    anchor_a: float,
+    anchor_b: float,
+    side: str,
+    expected_move_1d: Optional[float] = None,
+) -> Tuple[float, float]:
+    """
+    Build a trader-usable (lo, hi) entry zone from two reference anchors (e.g. sup_1 & lower_1sd)
+    with a minimum width tied to 1-SD volatility:
+        min_width = clamp(ENTRY_ZONE_1SD_FRAC * expected_move_1d, 2.0, 5.0)
+    If the raw gap is narrower than min_width:
+      - Long: keep lower support anchor (`lo`) fixed and expand upward (`hi = lo + min_width`)
+        so the worst-case fill (`hi`) stays honest/conservative without crowding SL below.
+      - Short: keep upper resistance anchor (`hi`) fixed and expand downward (`lo = hi - min_width`)
+        so the worst-case fill (`lo`) stays honest/conservative without crowding SL above.
+    """
+    lo, hi = min(float(anchor_a), float(anchor_b)), max(float(anchor_a), float(anchor_b))
+    raw_min = ENTRY_ZONE_MIN_WIDTH_PTS
+    if expected_move_1d is not None and math.isfinite(float(expected_move_1d)) and float(expected_move_1d) > 0:
+        raw_min = float(expected_move_1d) * ENTRY_ZONE_1SD_FRAC
+    min_width = round(max(ENTRY_ZONE_MIN_WIDTH_PTS, min(ENTRY_ZONE_MAX_MIN_WIDTH_PTS, raw_min)), 1)
+    if (hi - lo) + 1e-9 < min_width:
+        if side.strip().lower() == "long":
+            hi = round(lo + min_width, 1)
+        else:
+            lo = round(hi - min_width, 1)
+    return lo, hi
+
+
 SERIES_DIVIDER = "------------------------"
 
 
@@ -2515,10 +2550,13 @@ def _render_series_block(
         res_2 = float(tactical_levels["res_2"])
         sup_2 = float(tactical_levels["sup_2"])
 
+        _em_for_zone = expected_move_1d
+        if _em_for_zone is None and lower_1sd is not None and upper_1sd is not None:
+            _em_for_zone = (float(upper_1sd) - float(lower_1sd)) / 2.0
         _l_lo = lower_1sd if lower_1sd is not None else sup_1
-        long_entry_lo, long_entry_hi = min(_l_lo, sup_1), max(_l_lo, sup_1)
+        long_entry_lo, long_entry_hi = _compute_entry_zone(_l_lo, sup_1, "long", _em_for_zone)
         _s_hi = upper_1sd if upper_1sd is not None else res_1 + 3.0
-        short_entry_lo, short_entry_hi = min(res_1, _s_hi), max(res_1, _s_hi)
+        short_entry_lo, short_entry_hi = _compute_entry_zone(res_1, _s_hi, "short", _em_for_zone)
 
         if (
             flow_regime.startswith("New Long Build-up")
@@ -4421,8 +4459,9 @@ def build_interactive_dashboard(
             )
         s1, s2 = float(tac["sup_1"]), float(tac["sup_2"])
         r1, r2 = float(tac["res_1"]), float(tac["res_2"])
-        lo_l, hi_l = min(l1sd if l1sd is not None else s1, s1), max(l1sd if l1sd is not None else s1, s1)
-        lo_s, hi_s = min(r1, u1sd if u1sd is not None else r1 + 3.0), max(r1, u1sd if u1sd is not None else r1 + 3.0)
+        _em_es = (float(u1sd) - float(l1sd)) / 2.0 if (l1sd is not None and u1sd is not None) else None
+        lo_l, hi_l = _compute_entry_zone(l1sd if l1sd is not None else s1, s1, "long", _em_es)
+        lo_s, hi_s = _compute_entry_zone(r1, u1sd if u1sd is not None else r1 + 3.0, "short", _em_es)
         sl_l = s2 if s2 < lo_l else lo_l - 3.0
         sl_s = max(hi_s + 3.0, r1 + 3.0)
         tp_l = [t for t in ([r1] + ([float(mp_v)] if (mp_v is not None and abs(float(mp_v) - r1) >= 1.0) else [])) if t > hi_l] or [hi_l + 5.0]
