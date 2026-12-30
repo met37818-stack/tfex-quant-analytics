@@ -4640,6 +4640,80 @@ def build_interactive_dashboard(
                         _row_hint = f"{_tend} · แตะน้อยเกินจะเชื่อเป็นกำแพงแข็ง"
                     else:
                         _row_hint = _tend
+            _eff_map = _res.get("effectiveness") or {}
+
+            def _fmt_eff_item(eff_key: str, lbl: str) -> str:
+                _e = _eff_map.get(eff_key) or {}
+                _t_raw = _e.get("touched")
+                _t_s = f"{int(_t_raw)}" if _t_raw is not None else "n/a"
+                _rv_raw = _e.get("reversal_rate_pct")
+                _bk_raw = _e.get("breakout_rate_pct")
+                _rv_s = f"{_rv_raw}%" if _rv_raw is not None else "n/a"
+                _bk_s = f"{_bk_raw}%" if _bk_raw is not None else "n/a"
+                return f"<li><strong>{_esc_html(lbl)}:</strong> เด้ง {_esc_html(_rv_s)} / ทะลุ {_esc_html(_bk_s)} (แตะ {_esc_html(_t_s)})</li>"
+
+            _db_sess_txt = f"{_n_total} วัน" if _n_total is not None else "n/a"
+            _stat_html = (
+                f"<li><strong>ช่วงซีรีส์หลัก / DB รวม:</strong> {_n} วัน / {_esc_html(_db_sess_txt)}</li>"
+                f"<li><strong>วันเปลี่ยนซีรีส์:</strong> {_esc_html(_roll_txt)}</li>"
+                f"<li><strong>r (จุดเปลี่ยนเกม ↔ จุดดึงราคา):</strong> <code>{_esc_html(_gf_mp_r)}</code></li>"
+                f"{_fmt_eff_item('gamma_flip', 'GF (จุดเปลี่ยนเกม)')}"
+                f"{_fmt_eff_item('call_wall', 'CW (กำแพง Call)')}"
+                f"{_fmt_eff_item('put_wall', 'PW (กำแพง Put)')}"
+                f"{_fmt_eff_item('max_pain', 'MP (จุดดึงราคา)')}"
+            )
+
+            if _is_fix:
+                _n_check = "เป็นชุดข้อมูลจำลองสำหรับทดสอบระบบ ไม่ใช้ประเมินตลาดจริง"
+                _t_check = "ตัวเลขจำนวนครั้งที่แตะเป็นข้อมูลสังเคราะห์"
+                _trader_html = (
+                    "<li>ห้ามใช้ตัวเลขชุดนี้วางแผนเทรดจริง</li>"
+                    "<li>ใช้ตรวจโครงสร้างการแสดงผลของหน้า Dashboard เท่านั้น</li>"
+                )
+            else:
+                if _n < 40:
+                    _n_check = f"จำนวนวันน้อย ({_n} &lt; 40 วัน) — ค่าสถิติยังแกว่งได้ง่าย"
+                else:
+                    _n_check = f"จำนวนวันผ่านเกณฑ์เบื้องต้น ({_n} ≥ 40 วัน) — พอใช้ดูภาพรวมได้"
+                if _gf_t < 15:
+                    _t_check = f"จำนวนครั้งที่แตะจุดเปลี่ยนเกมน้อย (t={_gf_t} &lt; 15) — ไวต่อความผันผวนเพียง 1–2 วัน"
+                else:
+                    _t_check = f"จำนวนครั้งที่แตะจุดเปลี่ยนเกม (t={_gf_t} ≥ 15) — มีตัวอย่างพอใช้ดูแนวโน้ม"
+
+                if _n < 40 or _gf_t < 15:
+                    _trader_html = (
+                        "<li>ใช้เป็นโซนเฝ้าดูประกอบเท่านั้น — อย่ายึดเป็นกำแพงแข็งอัตโนมัติ</li>"
+                        "<li>รอเก็บตัวอย่างเพิ่มให้ครบอย่างน้อย 40 วันและมีจำนวนครั้งแตะมากขึ้นก่อนปรับกฎเทรด</li>"
+                    )
+                elif _gf_rev_val is not None and _gf_brk_val is not None and abs(float(_gf_rev_val) - float(_gf_brk_val)) <= 15.0:
+                    _trader_html = (
+                        "<li>เด้ง/ทะลุพอๆ กัน — เน้นดูสัญญาณยืนยันราคามากกว่าดักสวนทันที</li>"
+                        "<li>คุมจุดตัดขาดทุน (SL) และขนาดไม้ตามความเสี่ยงจริงของวันนั้น</li>"
+                    )
+                elif _gf_rev_val is not None and _gf_brk_val is not None and float(_gf_rev_val) > float(_gf_brk_val):
+                    _trader_html = (
+                        "<li>สถิติอดีตเอนเอียงไปทางเด้งที่จุดเปลี่ยนเกม ใช้เป็นโซนเฝ้าดูได้</li>"
+                        "<li>ยังต้องคุม SL เสมอเพราะพฤติกรรมอดีตไม่การันตีซีรีส์ถัดไป</li>"
+                    )
+                else:
+                    _trader_html = (
+                        "<li>สถิติอดีตเอนเอียงไปทางทะลุที่จุดเปลี่ยนเกม ระวังการดักสวน</li>"
+                        "<li>ติดตามแรงส่งตามเทรนด์เมื่อราคาหลุดกรอบพร้อมวอลุ่ม</li>"
+                    )
+
+            if _roll_d is not None and int(_roll_d) > 0:
+                _roll_check = f"รวมวันเปลี่ยนซีรีส์ {int(_roll_d)} วัน ช่วงใกล้วันหมดอายุราคาอาจแกว่งแรงกว่าปกติ"
+            elif _roll_d is not None:
+                _roll_check = "ไม่มีวันเปลี่ยนซีรีส์ในช่วงข้อมูลนี้"
+            else:
+                _roll_check = "ไม่มีข้อมูลแยกวันเปลี่ยนซีรีส์ (n/a)"
+
+            _analysis_html = (
+                f"<li>{_n_check}</li>"
+                f"<li>{_t_check}</li>"
+                f"<li>{_esc_html(_roll_check)}</li>"
+            )
+
             _arch_rows.append(
                 f"<tr>"
                 f"<td><strong>{_ser}</strong></td>"
@@ -4651,6 +4725,18 @@ def build_interactive_dashboard(
                 f"<div class=\"archive-row-hint\">{_esc_html(_row_hint)}</div></td>"
                 f"<td>{_badge}</td>"
                 f"</tr>"
+                f'<tr class="archive-detail-row">'
+                f'<td colspan="7">'
+                f'<details class="archive-series-detail">'
+                f'<summary class="archive-series-detail-summary">ดูสรุปสถิติและการตีความ · {_ser}</summary>'
+                f'<div class="archive-series-detail-grid">'
+                f'<div class="archive-detail-box"><div class="archive-detail-title">สถิติ</div><ul>{_stat_html}</ul></div>'
+                f'<div class="archive-detail-box"><div class="archive-detail-title">วิเคราะห์เชิงสถิติ</div><ul>{_analysis_html}</ul></div>'
+                f'<div class="archive-detail-box"><div class="archive-detail-title">มุมเทรดเดอร์</div><ul>{_trader_html}</ul></div>'
+                f'</div>'
+                f'</details>'
+                f'</td>'
+                f'</tr>'
             )
         _latest_rep = _archive_reports[0]
         _latest_ser = _esc_html(_latest_rep.get("series") or "ALL")
@@ -5254,6 +5340,53 @@ def build_interactive_dashboard(
         }}
         .archive-glossary-list li {{
             margin-bottom: 4px;
+        }}
+        .archive-detail-row td {{
+            padding: 0 10px 10px;
+            background-color: #101A29;
+            white-space: normal;
+            border-bottom: 1px solid #243349;
+        }}
+        .archive-series-detail {{
+            border: 1px solid #243349;
+            border-radius: 8px;
+            background-color: #0D1522;
+            padding: 6px 10px;
+        }}
+        .archive-series-detail-summary {{
+            cursor: pointer;
+            font-size: 0.78rem;
+            color: #93C5FD;
+            font-weight: 600;
+            user-select: none;
+        }}
+        .archive-series-detail-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 10px;
+            margin-top: 8px;
+        }}
+        .archive-detail-box {{
+            background-color: #142033;
+            border: 1px solid #243349;
+            border-radius: 6px;
+            padding: 8px 10px;
+            font-size: 0.77rem;
+            color: #CBD5E1;
+            line-height: 1.48;
+        }}
+        .archive-detail-title {{
+            font-weight: 700;
+            color: #E2E8F0;
+            margin-bottom: 4px;
+            font-size: 0.79rem;
+        }}
+        .archive-detail-box ul {{
+            margin: 0;
+            padding-left: 16px;
+        }}
+        .archive-detail-box li {{
+            margin-bottom: 3px;
         }}
         .chart-card {{
             background-color: #162030;

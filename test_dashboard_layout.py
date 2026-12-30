@@ -996,6 +996,24 @@ class TestDashboardLayout(unittest.TestCase):
             self.assertIn("รวมวันเปลี่ยนซีรีส์ 2 วัน", arch_sec)
             self.assertIn("จาก DB 90 วัน", arch_sec)
 
+            # Per-series collapsed <details> directly under each row (no open attribute)
+            self.assertEqual(arch_sec.count('<details class="archive-series-detail">'), 3)
+            self.assertNotIn('<details class="archive-series-detail" open', arch_sec)
+            for ser in ("S50H27", "S50Z26", "S50U26"):
+                self.assertIn(f"ดูสรุปสถิติและการตีความ · {ser}", arch_sec)
+            # All 3 plain-Thai blocks inside each dropdown
+            self.assertEqual(arch_sec.count('<div class="archive-detail-title">สถิติ</div>'), 3)
+            self.assertEqual(arch_sec.count('<div class="archive-detail-title">วิเคราะห์เชิงสถิติ</div>'), 3)
+            self.assertEqual(arch_sec.count('<div class="archive-detail-title">มุมเทรดเดอร์</div>'), 3)
+            # Missing optional JSON fields (CW/PW/MP and total_db_sessions on Z26/U26) fall back to n/a
+            self.assertIn("CW (กำแพง Call):</strong> เด้ง n/a / ทะลุ n/a (แตะ n/a)", arch_sec)
+            self.assertIn("ช่วงซีรีส์หลัก / DB รวม:</strong> 60 วัน / n/a", arch_sec)
+            # Sample-size / touch-count checks and actionable trader notes
+            self.assertIn("จำนวนวันน้อย (28 &lt; 40 วัน)", arch_sec)
+            self.assertIn("t=11 &lt; 15", arch_sec)
+            self.assertIn("ห้ามใช้ตัวเลขชุดนี้วางแผนเทรดจริง", arch_sec)
+            self.assertIn("ใช้เป็นโซนเฝ้าดูประกอบเท่านั้น", arch_sec)
+
             # Collapsed glossary <details> (no open attribute) mapped directly to visible Thai columns, no rho bullet
             self.assertIn('<details class="archive-glossary" id="archive-glossary">', arch_sec)
             glossary_sec = arch_sec.split('id="archive-glossary"', 1)[1].split("</details>", 1)[0]
