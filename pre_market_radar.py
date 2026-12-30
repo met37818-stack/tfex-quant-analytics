@@ -117,6 +117,107 @@ TFEX_FUTURES_FRICTION_PTS = TFEX_FUTURES_ROUND_TURN_FEE_PTS + TFEX_FUTURES_HALF_
 # Minimum IV - RV spread (vol points) required to clear option bid-ask spreads & fees.
 IV_RV_SHORT_PREMIUM_MIN_SPREAD_PTS = 3.0
 
+# Hybrid readiness gate for promoting the next quarterly series into dual-series mode
+# across 0. Executive Summary, header chips, Charts 3/4/5, and the Telegram playbook.
+MIN_NEXT_SERIES_DAYS = 20        # trading days of EOD history in the next series
+MIN_NEXT_SERIES_STRIKES = 6      # unique strikes with OI > 0 and valid solvable IV
+MIN_NEXT_SERIES_TOTAL_OI = 500   # minimum combined Call + Put options OI
+
+
+def evaluate_next_series_readiness(
+    front_series: str,
+    next_series: str,
+    history_days: Optional[int] = None,
+    iv_df_next: Optional[pd.DataFrame] = None,
+    res_df_next: Optional[pd.DataFrame] = None,
+    min_days: int = MIN_NEXT_SERIES_DAYS,
+    min_strikes: int = MIN_NEXT_SERIES_STRIKES,
+    min_total_oi: int = MIN_NEXT_SERIES_TOTAL_OI,
+) -> dict:
+    """Evaluate whether the next quarterly series is mature and liquid enough for dual-series mode."""
+    days = max(0, int(history_days or 0))
+    valid_strikes = 0
+    total_oi = 0
+
+    if iv_df_next is not None and not iv_df_next.empty:
+        if "strike" in iv_df_next.columns and "iv" in iv_df_next.columns:
+            _iv_num = pd.to_numeric(iv_df_next["iv"], errors="coerce")
+            _iv_ok = _iv_num.notna() & np.isfinite(_iv_num) & (_iv_num > 0)
+            if "oi" in iv_df_next.columns:
+                _oi_num = pd.to_numeric(iv_df_next["oi"], errors="coerce").fillna(0)
+                _valid_df = iv_df_next[_iv_ok & (_oi_num > 0)]
+            else:
+                _valid_df = iv_df_next.iloc[0:0]
+            if not _valid_df.empty:
+                valid_strikes = int(pd.to_numeric(_valid_df["strike"], errors="coerce").dropna().nunique())
+
+    if (
+        res_df_next is not None
+        and not res_df_next.empty
+        and "call_oi" in res_df_next.columns
+        and "put_oi" in res_df_next.columns
+    ):
+        _c_oi = pd.to_numeric(res_df_next["call_oi"], errors="coerce").fillna(0).sum()
+        _p_oi = pd.to_numeric(res_df_next["put_oi"], errors="coerce").fillna(0).sum()
+        total_oi = max(0, int(round(float(_c_oi + _p_oi))))
+    elif iv_df_next is not None and not iv_df_next.empty and "oi" in iv_df_next.columns:
+        _all_oi = pd.to_numeric(iv_df_next["oi"], errors="coerce").fillna(0).sum()
+        total_oi = max(0, int(round(float(_all_oi))))
+
+    different_series = bool(next_series and str(next_series) != str(front_series))
+    ready = (
+        different_series
+        and days >= min_days
+        and valid_strikes >= min_strikes
+        and total_oi >= min_total_oi
+    )
+    if ready:
+        status_note = ""
+    elif different_series:
+        status_note = (
+            f"{next_series} รอข้อมูลพร้อม: "
+            f"{days}/{min_days}d · {valid_strikes}/{min_strikes} strikes · OI {total_oi:,}/{min_total_oi:,}"
+        )
+    else:
+        status_note = ""
+
+    return {
+        "ready": ready,
+        "history_days": days,
+        "valid_strikes": valid_strikes,
+        "total_oi": total_oi,
+        "min_days": min_days,
+        "min_strikes": min_strikes,
+        "min_total_oi": min_total_oi,
+        "status_note": status_note,
+    }
+
+
+def is_next_series_ready(
+    front_series: str,
+    next_series: str,
+    history_days: Optional[int] = None,
+    iv_df_next: Optional[pd.DataFrame] = None,
+    res_df_next: Optional[pd.DataFrame] = None,
+    min_days: int = MIN_NEXT_SERIES_DAYS,
+    min_strikes: int = MIN_NEXT_SERIES_STRIKES,
+    min_total_oi: int = MIN_NEXT_SERIES_TOTAL_OI,
+) -> bool:
+    """Boolean convenience wrapper around evaluate_next_series_readiness()."""
+    return bool(
+        evaluate_next_series_readiness(
+            front_series=front_series,
+            next_series=next_series,
+            history_days=history_days,
+            iv_df_next=iv_df_next,
+            res_df_next=res_df_next,
+            min_days=min_days,
+            min_strikes=min_strikes,
+            min_total_oi=min_total_oi,
+        )["ready"]
+    )
+
+
 
 
 def init_analytics_tables(pipeline_url: str, auth_token: str):
@@ -2539,6 +2640,7 @@ def generate_thai_trading_playbook(
     front_dte: Optional[float] = None,
     front_expiry: Optional[str] = None,
     level_check_note: Optional[str] = None,
+    next_series_readiness: Optional[dict] = None,
 ) -> str:
     """
     Renders the dual-series Thai trading playbook for Telegram using one shared
@@ -2643,9 +2745,15 @@ def generate_thai_trading_playbook(
         elif _hist_n is not None and 0 < int(_hist_n) < 20:
             level_check_line = f"  📊 เช็กบริบทต่างชาติ: รอเก็บเพิ่ม (n={int(_hist_n)}/20d)"
 
+    _tg_gate = next_series_readiness
+    if _tg_gate is None and next_series_info and isinstance(next_series_info.get("readiness"), dict):
+        _tg_gate = next_series_info.get("readiness")
+    _tg_next_ready = True if _tg_gate is None else bool(_tg_gate.get("ready"))
+    _tg_pending_note = "" if _tg_next_ready else str(_tg_gate.get("status_note") or "")
+
     ns = next_series_info.get("series", "") if next_series_info else ""
     n_sett = next_series_info.get("settlement") if next_series_info else None
-    if ns and n_sett is not None:
+    if ns and n_sett is not None and _tg_next_ready:
         n_spread = next_series_info.get("spread")
         n_oi_pct = next_series_info.get("oi_pct")
         n_dte, n_exp_str = _resolve_series_meta(ns, next_series_info.get("dte"), next_series_info.get("expiry"))
@@ -2686,6 +2794,8 @@ def generate_thai_trading_playbook(
         ])
     else:
         lines.extend([SERIES_DIVIDER, flow_line])
+        if _tg_pending_note:
+            lines.append(f"  ⏳ {html.escape(_tg_pending_note, quote=True)}")
 
     if level_check_line:
         lines.append(level_check_line)
@@ -3003,6 +3113,7 @@ def build_interactive_dashboard(
     tactical_levels: dict = None,
     validation_report: dict = None,
     validation_reports: Optional[List[dict]] = None,
+    next_series_readiness: Optional[dict] = None,
 ) -> str:
     """
     Generates a standalone, responsive, mobile-friendly HTML report with 5 independent
@@ -3446,12 +3557,33 @@ def build_interactive_dashboard(
             return f"{scaled:+.3f} {unit_label}"
         return f"{scaled:+.4f} {unit_label}"
 
-    has_next_panel = (
+    _has_next_res = (
         next_series != front_series
         and next_series_metrics is not None
         and next_series_metrics.get("res_df") is not None
         and not next_series_metrics["res_df"].empty
     )
+    _next_res_df_for_gate = next_series_metrics["res_df"] if (next_series_metrics is not None) else None
+    _explicit_gate = next_series_readiness
+    if _explicit_gate is None and next_series_info and isinstance(next_series_info.get("readiness"), dict):
+        _explicit_gate = next_series_info.get("readiness")
+    if _explicit_gate is None and next_series_info and "history_days" in next_series_info:
+        _explicit_gate = evaluate_next_series_readiness(
+            front_series=front_series,
+            next_series=next_series,
+            history_days=next_series_info.get("history_days"),
+            iv_df_next=iv_df_next,
+            res_df_next=_next_res_df_for_gate,
+        )
+
+    if _explicit_gate is not None:
+        _allow_next_series = bool(_explicit_gate.get("ready"))
+        has_next_panel = _allow_next_series and _has_next_res
+        _next_pending_note = "" if has_next_panel else str(_explicit_gate.get("status_note") or "")
+    else:
+        _allow_next_series = True
+        has_next_panel = _has_next_res
+        _next_pending_note = ""
 
     # Normalize Y-axis unit across front & next panels so side-by-side comparisons never mix THB/pt and kTHB/pt.
     def _max_abs_gex_mb(df: pd.DataFrame) -> float:
@@ -3691,7 +3823,7 @@ def build_interactive_dashboard(
                 )
             )
 
-    if not iv_df_next.empty and next_series != front_series:
+    if _allow_next_series and not iv_df_next.empty and next_series != front_series:
         _next_otypes = iv_df_next["option_type"].astype(str).str.strip().str.upper()
         c_next_raw = iv_df_next[(_next_otypes == "C") & (iv_df_next["iv"].notnull())].sort_values("strike")
         c_next, _n_clip, _n_ill, _n_cap = _clip_iv_outliers(c_next_raw)
@@ -3931,7 +4063,7 @@ def build_interactive_dashboard(
     chart5_html = fig5.to_html(include_plotlyjs=False, full_html=False, config=plotly_config)
 
     _front_dte_chip = _dte_chip_html(front_series, front_dte, front_expiry, is_next=False)
-    _next_dte_chip = _dte_chip_html(next_series, _n_dte_top, _n_exp_top, is_next=True) if next_series != front_series else ""
+    _next_dte_chip = _dte_chip_html(next_series, _n_dte_top, _n_exp_top, is_next=True) if (_allow_next_series and next_series != front_series) else ""
     _dte_row_front = f'<div class="chart-dte-row">{_front_dte_chip}</div>'
     _dte_row_both = f'<div class="chart-dte-row">{_front_dte_chip}{_next_dte_chip}</div>'
 
@@ -4013,7 +4145,7 @@ def build_interactive_dashboard(
             {_render_takeaways_box(num, bullets, accent_color=accent)}
         </section>"""
 
-    has_next_iv_curve = (next_series != front_series and not c_next.empty)
+    has_next_iv_curve = (_allow_next_series and next_series != front_series and not c_next.empty)
     c4_title = (
         f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})"
         if has_next_iv_curve
@@ -4052,23 +4184,26 @@ def build_interactive_dashboard(
     n_dte = next_series_info.get("dte") if next_series_info else None
     n_exp = next_series_info.get("expiry") if next_series_info else None
     ro_warn = False
-    if front_dte is not None or next_series_info is not None:
+    if front_dte is not None or (_allow_next_series and next_series_info is not None):
         ro_parts: List[str] = []
         if front_dte is not None:
             f_exp_sfx = f" ({front_expiry})" if front_expiry else ""
             ro_parts.append(f"{front_series} DTE ~{int(round(front_dte))}d{f_exp_sfx}")
             if front_dte <= 5:
                 ro_warn = True
-        if n_oi_pct is not None:
+        if _allow_next_series and n_oi_pct is not None:
             ro_parts.append(f"{next_series} {n_oi_pct:.0f}% OI")
             if n_oi_pct >= 50:
                 ro_warn = True
-        if n_spread is not None:
+        if _allow_next_series and n_spread is not None:
             ro_parts.append(f"Spread {n_spread:+.1f}")
         if ro_parts:
             prefix = "⚠️ Rollover: " if ro_warn else "Rollover: "
             cls = "badge-warn" if ro_warn else "badge-info"
             badges_html_parts.append(f'<span class="badge {cls}">{_esc_html(prefix + " · ".join(ro_parts))}</span>')
+
+    if (not has_next_panel) and _next_pending_note:
+        badges_html_parts.append(f'<span class="badge badge-info">⏳ {_esc_html(_next_pending_note)}</span>')
 
     missing_dq: List[str] = []
     partial_dq: List[str] = []
@@ -4302,6 +4437,8 @@ def build_interactive_dashboard(
         _es_warns.append("ขาด: " + _esc_html(" · ".join(missing_dq)))
     if total_iv_dropped > 0:
         _es_warns.append(f"ตัด IV สภาพคล่องต่ำ {total_iv_dropped} จุด")
+    if (not _es_has_dual) and _next_pending_note:
+        _es_warns.append(_esc_html(_next_pending_note))
     _es_dq_html = (
         f'<div class="exec-dq-bar">⚠️ <strong>หมายเหตุข้อมูล:</strong> {" | ".join(_es_warns)}</div>'
         if _es_warns
@@ -5794,6 +5931,36 @@ def run_premarket_radar(
     elif next_series_info is not None:
         print(f"[QUANT-NEXT] {next_series}: [UNAVAILABLE] empty options chain")
 
+    # 6.3 Hybrid Readiness Gate for Next Series (single-series -> dual-series transition)
+    _next_readiness = None
+    if next_series_info is not None:
+        _next_history_days = 0
+        _, _nh_rows = execute_turso_sql(
+            pipeline_url, turso_token,
+            "SELECT COUNT(DISTINCT trade_date) FROM eod_futures_series WHERE series = ? AND trade_date <= ?;",
+            [next_series, t_0],
+        )
+        if _nh_rows and _nh_rows[0] and _nh_rows[0][0] is not None:
+            _next_history_days = int(_nh_rows[0][0])
+        next_series_info["history_days"] = _next_history_days
+        _next_readiness = evaluate_next_series_readiness(
+            front_series=front_series,
+            next_series=next_series,
+            history_days=_next_history_days,
+            iv_df_next=next_opts,
+            res_df_next=_next_metrics["res_df"] if _next_metrics is not None else None,
+        )
+        next_series_info["readiness"] = _next_readiness
+        if _next_readiness["ready"]:
+            print(
+                f"[DUAL-SERIES] {next_series} READY: "
+                f"{_next_readiness['history_days']}/{_next_readiness['min_days']}d, "
+                f"{_next_readiness['valid_strikes']}/{_next_readiness['min_strikes']} strikes, "
+                f"OI {_next_readiness['total_oi']:,}/{_next_readiness['min_total_oi']:,}"
+            )
+        else:
+            print(f"[DUAL-SERIES] {_next_readiness['status_note']} — staying in single-series mode ({front_series}).")
+
     # 7. Smart Money Flow Decomposition
     _, inv_rows = execute_turso_sql(
         pipeline_url, turso_token,
@@ -6012,6 +6179,7 @@ def run_premarket_radar(
         tactical_levels=tactical_levels,
         validation_report=validation_report,
         validation_reports=validation_reports,
+        next_series_readiness=_next_readiness,
     )
     print(f"[CHART] Interactive Plotly report generated: {html_file}")
 
@@ -6072,6 +6240,7 @@ def run_premarket_radar(
             next_series_info=next_series_info,
             front_dte=(expiry_front - t_0_dt).days,
             front_expiry=_short_thai_date(expiry_front),
+            next_series_readiness=_next_readiness,
         )
 
         # 10. Dispatch to Telegram (before DB log commit so failed alerts are retried)

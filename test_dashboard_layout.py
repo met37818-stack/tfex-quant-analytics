@@ -968,6 +968,188 @@ class TestDashboardLayout(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_hybrid_next_series_readiness_gate_boundaries(self):
+        # Verify default constants
+        self.assertEqual(pmr.MIN_NEXT_SERIES_DAYS, 20)
+        self.assertEqual(pmr.MIN_NEXT_SERIES_STRIKES, 6)
+        self.assertEqual(pmr.MIN_NEXT_SERIES_TOTAL_OI, 500)
+
+        def _make_next_iv(n_strikes: int, oi_per_strike: int) -> pd.DataFrame:
+            return pd.DataFrame([
+                {"strike": 980.0 + i * 10.0, "option_type": "C", "iv": 0.13 + i * 0.002, "oi": oi_per_strike}
+                for i in range(n_strikes)
+            ])
+
+        def _make_next_res(n_strikes: int, call_oi: int, put_oi: int) -> pd.DataFrame:
+            return pd.DataFrame([
+                {
+                    "strike": 980.0 + i * 10.0,
+                    "call_oi": call_oi,
+                    "put_oi": put_oi,
+                    "iv": 0.13,
+                    "gamma": 0.002,
+                    "call_gex_mb": 0.5,
+                    "put_gex_mb": -0.4,
+                    "net_gex_mb": 0.1,
+                    "cum_gex": 0.1 * (i + 1),
+                }
+                for i in range(n_strikes)
+            ])
+
+        def _render_pair(history_days: int, iv_df: pd.DataFrame, res_df: pd.DataFrame):
+            readiness = pmr.evaluate_next_series_readiness(
+                front_series="S50H27",
+                next_series="S50M27",
+                history_days=history_days,
+                iv_df_next=iv_df,
+                res_df_next=res_df,
+            )
+            info = {
+                "series": "S50M27",
+                "settlement": 1002.0,
+                "spread": -6.4,
+                "oi_pct": 18.0,
+                "dte": 181,
+                "expiry": "29 มิ.ย.",
+                "history_days": history_days,
+                "readiness": readiness,
+                "atm_iv": 0.132,
+                "expected_move_1d": 8.0,
+                "upper_1sd": 1010.0,
+                "lower_1sd": 994.0,
+                "max_pain": 1000.0,
+                "call_wall": 1020.0,
+                "put_wall": 990.0,
+                "gamma_flip_val": 998.0,
+                "is_positive_gamma": True,
+                "tactical_levels": {"sup_2": 980.0, "sup_1": 990.0, "res_1": 1010.0, "res_2": 1020.0},
+            }
+            metrics = {
+                "res_df": res_df,
+                "gamma_flip_val": 998.0,
+                "call_wall": 1020.0,
+                "put_wall": 990.0,
+                "max_pain": 1000.0,
+                "upper_1sd": 1010.0,
+                "lower_1sd": 994.0,
+                "tactical_levels": info["tactical_levels"],
+            }
+            html_path = pmr.build_interactive_dashboard(
+                trade_date=self.trade_date,
+                futures_ref=1008.4,
+                front_series="S50H27",
+                next_series="S50M27",
+                res_df=self.res_df,
+                gamma_flip_cum=1002.0,
+                call_wall=1020.0,
+                put_wall=990.0,
+                max_pain=1000.0,
+                iv_df_front=self.iv_front,
+                iv_df_next=iv_df,
+                foreign_regime="Short Covering",
+                upper_1sd=1016.0,
+                lower_1sd=1000.0,
+                foreign_footprint=self.foreign_footprint,
+                vol_time_series=self.vol_time_series,
+                write_public_index=False,
+                next_ref=1002.0,
+                next_series_info=info,
+                next_series_metrics=metrics,
+                front_dte=90,
+                front_expiry="30 มี.ค.",
+                generated_at_bkk="07:30",
+                next_series_readiness=readiness,
+            )
+            with open(html_path, "r", encoding="utf-8") as f:
+                html_out = f.read()
+            tg_out = pmr.generate_thai_trading_playbook(
+                trade_date=self.trade_date,
+                as_of_time_bkk="07:30",
+                futures_ref=1008.4,
+                front_series="S50H27",
+                atm_iv=0.12,
+                expected_move_1d=8.0,
+                upper_1sd=1016.0,
+                lower_1sd=1000.0,
+                tactical_levels={"sup_2": 990.0, "sup_1": 1000.0, "res_1": 1020.0, "res_2": 1030.0},
+                max_pain=1000.0,
+                call_wall=1020.0,
+                put_wall=990.0,
+                gamma_flip_val=1002.0,
+                is_positive_gamma=True,
+                gamma_zone_title="Positive Gamma",
+                gamma_desc="desc",
+                total_net_gex=1.2,
+                foreign_net=1500,
+                delta_oi=500,
+                inst_net=-500,
+                local_net=-1000,
+                flow_regime="New Long",
+                flow_emoji="🟢",
+                foreign_footprint=self.foreign_footprint,
+                next_series_info=info,
+                front_dte=90,
+                front_expiry="30 มี.ค.",
+                next_series_readiness=readiness,
+            )
+            return readiness, html_out, tg_out
+
+        # (a) < 20 days stays single-series even with >= 6 strikes and OI >= 500
+        iv_ok = _make_next_iv(6, 100)
+        res_ok = _make_next_res(6, 50, 50)  # total OI = 600
+        r_a, html_a, tg_a = _render_pair(19, iv_ok, res_ok)
+        self.assertFalse(r_a["ready"])
+        self.assertFalse(pmr.is_next_series_ready("S50H27", "S50M27", 19, iv_ok, res_ok))
+        self.assertIn("Single-Series: S50H27", html_a)
+        self.assertNotIn("Dual-Series: S50H27 + S50M27", html_a)
+        self.assertNotIn('data-series-grid="3"', html_a)
+        self.assertNotIn("Front (S50H27) vs Next (S50M27)", html_a)
+        self.assertIn("S50M27 รอข้อมูลพร้อม: 19/20d · 6/6 strikes · OI 600/500", html_a)
+        self.assertIn("S50M27 รอข้อมูลพร้อม: 19/20d · 6/6 strikes · OI 600/500", tg_a)
+        self.assertNotIn("M27-H27", tg_a)
+        self.assertEqual(self._count_rendered_plotly_plots(html_a), 5)
+
+        # (b) >= 20 days and OI >= 500 but < 6 valid strikes stays single-series
+        iv_few = _make_next_iv(5, 120)
+        res_few = _make_next_res(5, 60, 60)  # total OI = 600
+        r_b, html_b, tg_b = _render_pair(20, iv_few, res_few)
+        self.assertFalse(r_b["ready"])
+        self.assertFalse(pmr.is_next_series_ready("S50H27", "S50M27", 20, iv_few, res_few))
+        self.assertIn("Single-Series: S50H27", html_b)
+        self.assertNotIn('data-series-grid="5"', html_b)
+        self.assertIn("S50M27 รอข้อมูลพร้อม: 20/20d · 5/6 strikes · OI 600/500", html_b)
+        self.assertIn("S50M27 รอข้อมูลพร้อม: 20/20d · 5/6 strikes · OI 600/500", tg_b)
+        self.assertNotIn("M27-H27", tg_b)
+        self.assertEqual(self._count_rendered_plotly_plots(html_b), 5)
+
+        # (c) >= 20 days and >= 6 strikes but total OI < 500 stays single-series
+        iv_low_oi = _make_next_iv(6, 80)
+        res_low_oi = _make_next_res(6, 40, 40)  # total OI = 480
+        r_c, html_c, tg_c = _render_pair(25, iv_low_oi, res_low_oi)
+        self.assertFalse(r_c["ready"])
+        self.assertFalse(pmr.is_next_series_ready("S50H27", "S50M27", 25, iv_low_oi, res_low_oi))
+        self.assertIn("Single-Series: S50H27", html_c)
+        self.assertNotIn("switchSeries('both')", html_c)
+        self.assertIn("S50M27 รอข้อมูลพร้อม: 25/20d · 6/6 strikes · OI 480/500", html_c)
+        self.assertIn("S50M27 รอข้อมูลพร้อม: 25/20d · 6/6 strikes · OI 480/500", tg_c)
+        self.assertNotIn("M27-H27", tg_c)
+        self.assertEqual(self._count_rendered_plotly_plots(html_c), 5)
+
+        # (d) All 3 thresholds met switches cleanly to dual-series across ALL surfaces
+        r_d, html_d, tg_d = _render_pair(20, iv_ok, res_ok)
+        self.assertTrue(r_d["ready"])
+        self.assertTrue(pmr.is_next_series_ready("S50H27", "S50M27", 20, iv_ok, res_ok))
+        self.assertIn("Dual-Series: S50H27 + S50M27", html_d)
+        self.assertIn("switchSeries('both')", html_d)
+        self.assertIn('data-series-grid="3"', html_d)
+        self.assertIn('data-series-grid="5"', html_d)
+        self.assertIn("Front (S50H27) vs Next (S50M27)", html_d)
+        self.assertNotIn("S50M27 รอข้อมูลพร้อม", html_d)
+        self.assertNotIn("S50M27 รอข้อมูลพร้อม", tg_d)
+        self.assertIn("[M27-H27]", tg_d)
+        self.assertIn("S50M27", tg_d)
+        self.assertEqual(self._count_rendered_plotly_plots(html_d), 7)
+
 
 if __name__ == "__main__":
     unittest.main()
