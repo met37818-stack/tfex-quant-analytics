@@ -277,6 +277,87 @@ def assemble_panel(log_df: pd.DataFrame, fut_df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _previous_quarterly_series(series: str) -> Optional[str]:
+    """Return the immediately preceding quarterly S50[HMUZ]YY contract code, or None."""
+    s = str(series or "").strip().upper()
+    if len(s) != 6 or not s.startswith("S50") or s[3] not in _QUARTER_MONTH or not s[4:].isdigit():
+        return None
+    order = ("H", "M", "U", "Z")
+    idx = order.index(s[3])
+    yr = int(s[4:])
+    if idx == 0:
+        return f"S50{order[-1]}{(yr - 1) % 100:02d}"
+    return f"S50{order[idx - 1]}{yr:02d}"
+
+
+def filter_front_month_window(
+    panel: pd.DataFrame,
+    target_series: Optional[str] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Restrict validation strictly to sessions when each series acted as the active
+    front-month (excluding deferred/next-series trading before the prior contract expired).
+    Recomputes next-day OHLC targets inside the filtered window so the final expiry
+    session never leaks next-series prices via shift(-1).
+    """
+    total_db_sessions = int(len(panel)) if panel is not None else 0
+    if panel is None or panel.empty:
+        return pd.DataFrame(), {
+            "window_mode": "front_month" if target_series else "all_front_months",
+            "total_db_sessions": total_db_sessions,
+            "front_month_sessions": 0,
+            "rollover_sessions": 0,
+            "excluded_other_series_sessions": total_db_sessions,
+            "prev_series_expiry": None,
+            "series_expiry": None,
+        }
+
+    norm_target = str(target_series).strip().upper() if target_series else None
+    if norm_target:
+        prev_ser = _previous_quarterly_series(norm_target)
+        prev_exp = _approx_expiry_date(prev_ser) if prev_ser else None
+        ser_exp = _approx_expiry_date(norm_target)
+
+        sub = panel.copy()
+        ser_col = sub["front_series"].astype(str).str.strip().str.upper()
+        mask = ser_col == norm_target
+        if prev_exp is not None:
+            mask = mask & (sub["trade_date"].astype(str).str[:10] > prev_exp.isoformat())
+        if ser_exp is not None:
+            mask = mask & (sub["trade_date"].astype(str).str[:10] <= ser_exp.isoformat())
+
+        sub = sub[mask].sort_values("trade_date").reset_index(drop=True)
+        # Recompute next-session columns inside the single-series front-month window
+        if not sub.empty:
+            sub["next_high"] = sub["high_px"].shift(-1)
+            sub["next_low"] = sub["low_px"].shift(-1)
+            sub["next_close"] = sub["close_px"].shift(-1).fillna(sub["sett_px"].shift(-1))
+
+        roll_n = int(sub["is_rollover"].fillna(False).sum()) if (not sub.empty and "is_rollover" in sub.columns) else 0
+        meta = {
+            "window_mode": "front_month",
+            "total_db_sessions": total_db_sessions,
+            "front_month_sessions": int(len(sub)),
+            "rollover_sessions": roll_n,
+            "excluded_other_series_sessions": max(0, total_db_sessions - int(len(sub))),
+            "prev_series_expiry": prev_exp.isoformat() if prev_exp else None,
+            "series_expiry": ser_exp.isoformat() if ser_exp else None,
+        }
+        return sub, meta
+
+    sub = panel.sort_values("trade_date").reset_index(drop=True)
+    roll_n = int(sub["is_rollover"].fillna(False).sum()) if "is_rollover" in sub.columns else 0
+    return sub, {
+        "window_mode": "all_front_months",
+        "total_db_sessions": total_db_sessions,
+        "front_month_sessions": int(len(sub)),
+        "rollover_sessions": roll_n,
+        "excluded_other_series_sessions": 0,
+        "prev_series_expiry": None,
+        "series_expiry": None,
+    }
+
+
 def _corr_pair(x: pd.Series, y: pd.Series) -> Dict[str, Any]:
     sub = pd.DataFrame({"x": pd.to_numeric(x, errors="coerce"), "y": pd.to_numeric(y, errors="coerce")}).dropna()
     n = int(len(sub))
@@ -386,6 +467,13 @@ def print_report(res: Dict[str, Any], warnings: List[str]) -> None:
         return
 
     dr = res["date_range"]
+    w_mode = res.get("window_mode")
+    if w_mode:
+        print(
+            f"Window: {w_mode} | front_month={res.get('front_month_sessions', res['n_sessions'])} "
+            f"/ total_db={res.get('total_db_sessions', res['n_sessions'])} "
+            f"(rollover={res.get('rollover_sessions', res['rollover_split'].get('rollover', 0))})"
+        )
     print(f"Sessions: n={res['n_sessions']} ({dr[0]} .. {dr[1]}) | Rollover split: {res['rollover_split']}\n")
 
     print("1) Pairwise Level Correlations (Pearson r / Spearman rho)")
@@ -526,14 +614,24 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     panel = assemble_panel(log_df, fut_df)
     target_series = str(args.series).strip().upper() if args.series else None
-    if target_series and not panel.empty:
-        panel = panel[panel["front_series"].astype(str).str.strip().str.upper() == target_series].reset_index(drop=True)
-        if panel.empty:
-            warnings.append(f"No sessions matched --series {target_series}.")
+    panel, window_meta = filter_front_month_window(panel, target_series=target_series)
+    if target_series and panel.empty:
+        warnings.append(f"No front-month sessions matched --series {target_series}.")
 
     res = analyze(panel)
+    res.update({
+        "window_mode": window_meta["window_mode"],
+        "total_db_sessions": window_meta["total_db_sessions"],
+        "front_month_sessions": window_meta["front_month_sessions"],
+        "rollover_sessions": window_meta["rollover_sessions"],
+    })
     payload = {
         "series": target_series or "ALL",
+        "window_mode": window_meta["window_mode"],
+        "total_db_sessions": window_meta["total_db_sessions"],
+        "front_month_sessions": window_meta["front_month_sessions"],
+        "rollover_sessions": window_meta["rollover_sessions"],
+        "excluded_other_series_sessions": window_meta["excluded_other_series_sessions"],
         "generated_at_bkk": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S"),
         "source": used_source,
         "results": res,

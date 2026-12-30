@@ -898,10 +898,18 @@ class TestDashboardLayout(unittest.TestCase):
             }
             h27 = {
                 "series": "S50H27",
+                "window_mode": "front_month",
+                "total_db_sessions": 90,
+                "front_month_sessions": 28,
+                "rollover_sessions": 2,
                 "generated_at_bkk": "2027-03-30 18:00:00",
                 "source": "turso",
                 "results": {
                     "n_sessions": 28,
+                    "window_mode": "front_month",
+                    "total_db_sessions": 90,
+                    "front_month_sessions": 28,
+                    "rollover_sessions": 2,
                     "date_range": ["2027-01-05", "2027-03-30"],
                     "rollover_split": {"rollover": 2, "non_rollover": 26},
                     "correlations": {"gamma_flip vs max_pain": {"n": 28, "pearson_r": 0.512}},
@@ -984,10 +992,14 @@ class TestDashboardLayout(unittest.TestCase):
             self.assertIn("ข้อมูลจำลอง (ทดสอบ)", arch_sec)
             self.assertIn("พบข้อมูลทดสอบ (Fixture)", arch_sec)
             self.assertIn("แตะน้อยเกินจะเชื่อเป็นกำแพงแข็ง", arch_sec)
+            self.assertIn("เฉพาะช่วงซีรีส์หลัก", arch_sec)
+            self.assertIn("รวมวันเปลี่ยนซีรีส์ 2 วัน", arch_sec)
+            self.assertIn("จาก DB 90 วัน", arch_sec)
 
             # Collapsed glossary <details> (no open attribute)
             self.assertIn('<details class="archive-glossary" id="archive-glossary">', arch_sec)
             self.assertIn("ดูคำอธิบายศัพท์สถิติ", arch_sec)
+            self.assertIn("Front-month only", arch_sec)
             self.assertIn("Pearson correlation", arch_sec)
             self.assertIn("Spearman rank correlation", arch_sec)
 

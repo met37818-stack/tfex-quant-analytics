@@ -117,6 +117,39 @@ class TestStructuralLevelsAutoValidation(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse(slv.is_committable_report(fallback_out))
 
+    def test_front_month_window_filtering_and_metadata(self):
+        out_path = os.path.join(self.tmp_dir, "S50Z26_fm.json")
+        rc = slv.main(["--fixture", "--series", "S50Z26", "--output", out_path])
+        self.assertEqual(rc, 0)
+        with open(out_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+
+        self.assertEqual(payload["series"], "S50Z26")
+        self.assertEqual(payload["window_mode"], "front_month")
+        self.assertGreater(payload["total_db_sessions"], payload["front_month_sessions"])
+        self.assertGreater(payload["front_month_sessions"], 0)
+        self.assertEqual(
+            payload["total_db_sessions"],
+            payload["front_month_sessions"] + payload["excluded_other_series_sessions"],
+        )
+        res = payload["results"]
+        self.assertEqual(res["window_mode"], "front_month")
+        self.assertEqual(res["n_sessions"], payload["front_month_sessions"])
+        self.assertEqual(res["front_month_sessions"], payload["front_month_sessions"])
+        self.assertEqual(res["total_db_sessions"], payload["total_db_sessions"])
+        self.assertEqual(res["rollover_sessions"], res["rollover_split"]["rollover"])
+        # All included sessions strictly follow S50U26 expiry (2026-09-29)
+        self.assertGreater(res["date_range"][0], "2026-09-29")
+        self.assertLessEqual(res["date_range"][1], "2026-12-29")
+
+        # Verify no cross-series shift(-1) leakage on final session of filtered window
+        log_df, fut_df, _ = slv.build_synthetic_fixture()
+        panel = slv.assemble_panel(log_df, fut_df)
+        u26_panel, u26_meta = slv.filter_front_month_window(panel, target_series="S50U26")
+        self.assertEqual(u26_meta["window_mode"], "front_month")
+        self.assertTrue(u26_panel["next_close"].isna().iloc[-1])
+        self.assertTrue(u26_panel["next_high"].isna().iloc[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

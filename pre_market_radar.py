@@ -4537,11 +4537,37 @@ def build_interactive_dashboard(
         for _rep in _archive_reports:
             _res = _rep.get("results") or {}
             _ser = _esc_html(_rep.get("series") or "ALL")
-            _n = int(_res.get("n_sessions") or 0)
+            _n_raw = _res.get("front_month_sessions")
+            if _n_raw is None:
+                _n_raw = _rep.get("front_month_sessions")
+            if _n_raw is None:
+                _n_raw = _res.get("n_sessions")
+            _n = int(_n_raw or 0)
+            _n_total_raw = _res.get("total_db_sessions")
+            if _n_total_raw is None:
+                _n_total_raw = _rep.get("total_db_sessions")
+            _n_total = int(_n_total_raw) if _n_total_raw is not None else None
+            _window_mode = str(_rep.get("window_mode") or _res.get("window_mode") or "front_month").strip().lower()
             _dr = _res.get("date_range") or []
             _dr_txt = f"{_esc_html(_dr[0])} → {_esc_html(_dr[1])}" if len(_dr) >= 2 else "n/a"
-            _roll_d = (_res.get("rollover_split") or {}).get("rollover")
+            _roll_d = _res.get("rollover_sessions")
+            if _roll_d is None:
+                _roll_d = _rep.get("rollover_sessions")
+            if _roll_d is None:
+                _roll_d = (_res.get("rollover_split") or {}).get("rollover")
             _roll_txt = f"{int(_roll_d)} วัน" if _roll_d is not None else "n/a"
+            _days_sub_parts: List[str] = []
+            if _window_mode == "front_month":
+                _days_sub_parts.append("เฉพาะช่วงซีรีส์หลัก")
+            if _roll_d is not None and int(_roll_d) > 0:
+                _days_sub_parts.append(f"รวมวันเปลี่ยนซีรีส์ {int(_roll_d)} วัน")
+            if _n_total is not None and _n_total > _n:
+                _days_sub_parts.append(f"จาก DB {_n_total} วัน")
+            _days_sub_html = (
+                f'<div class="archive-row-hint">{" · ".join(_esc_html(p) for p in _days_sub_parts)}</div>'
+                if _days_sub_parts
+                else ""
+            )
             _gf_mp = (_res.get("correlations") or {}).get("gamma_flip vs max_pain") or {}
             _gf_mp_r_val = _gf_mp.get("pearson_r")
             _gf_mp_r = f"{float(_gf_mp_r_val):+.3f}" if _gf_mp_r_val is not None else "n/a"
@@ -4578,7 +4604,7 @@ def build_interactive_dashboard(
             _arch_rows.append(
                 f"<tr>"
                 f"<td><strong>{_ser}</strong></td>"
-                f"<td>{_n}</td>"
+                f"<td>{_n}{_days_sub_html}</td>"
                 f"<td>{_dr_txt}</td>"
                 f"<td>{_roll_txt}</td>"
                 f"<td><code>{_gf_mp_r}</code></td>"
@@ -4628,6 +4654,7 @@ def build_interactive_dashboard(
                     <details class="archive-glossary" id="archive-glossary">
                         <summary class="archive-glossary-summary">ดูคำอธิบายศัพท์สถิติ</summary>
                         <ul class="archive-glossary-list">
+                            <li><strong>ช่วงซีรีส์หลัก (Front-month only):</strong> นับเฉพาะวันที่ซีรีส์นั้นเป็นสัญญาหลักที่มีสภาพคล่องสูงสุดเท่านั้น ตัดช่วงก่อนหน้านั้น (ตอนยังเป็นซีรีส์ถัดไปที่สภาพคล่องบาง) ออก เพื่อไม่ให้ระดับแนวรับ/ต้านและความสัมพันธ์เพี้ยน</li>
                             <li><strong><code>r</code> (Pearson correlation):</strong> ค่าวัดว่าตัวเลขสองชุดขยับไปทางเดียวกันแค่ไหน (ใกล้ +1 ไปทางเดียวกัน, ใกล้ 0 ไม่เกี่ยวกัน, ใกล้ -1 สวนทางกัน)</li>
                             <li><strong><code>rho</code> (Spearman rank correlation):</strong> คล้ายค่า <code>r</code> แต่ดูจากการเรียงลำดับมาก-น้อย ช่วยลดผลกระทบจากวันที่ราคาแกว่งแรงผิดปกติ</li>
                             <li><strong><code>t</code> (จำนวนครั้งที่แตะ):</strong> จำนวนวันที่ราคาขยับเข้าไปแตะระดับนั้นจริง ถ้าแตะน้อยกว่า 15 ครั้งถือว่าตัวอย่างน้อยเกินไป</li>
