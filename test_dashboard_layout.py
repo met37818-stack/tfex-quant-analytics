@@ -760,6 +760,115 @@ class TestDashboardLayout(unittest.TestCase):
         self.assertIn('data-series-grid="5"', h2)
         self.assertIn("S50M27 · DTE ~181d · Exp 29 มิ.ย.", h2)
 
+    def test_redesigned_exec_summary_and_offline_validation_json(self):
+        import json
+        import tempfile
+
+        val_payload = {
+            "series": "S50Z26",
+            "generated_at_bkk": "2026-12-29 18:00:00",
+            "source": "fixture",
+            "results": {
+                "n_sessions": 62,
+                "date_range": ["2026-10-01", "2026-12-29"],
+                "effectiveness": {
+                    "call_wall": {"touched": 12, "reversal_rate_pct": 66.7, "breakout_rate_pct": 16.7},
+                    "put_wall": {"touched": 9, "reversal_rate_pct": 55.6, "breakout_rate_pct": 22.2},
+                    "gamma_flip": {"touched": 28, "reversal_rate_pct": 60.7, "breakout_rate_pct": 14.3},
+                    "max_pain": {"touched": 10, "reversal_rate_pct": 70.0, "breakout_rate_pct": 10.0},
+                },
+            },
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(val_payload, tf)
+            tmp_json_path = tf.name
+
+        try:
+            loaded = pmr._load_validation_report_json(tmp_json_path)
+            self.assertIsNotNone(loaded)
+
+            # Single-series mode with DQ warning + offline validation note
+            with patch.object(pmr, "execute_turso_sql", side_effect=AssertionError("Must not query Turso")):
+                html_single = pmr.build_interactive_dashboard(
+                    trade_date=self.trade_date,
+                    futures_ref=1008.4,
+                    front_series="S50H27",
+                    next_series="S50H27",
+                    res_df=self.res_df,
+                    gamma_flip_cum=978.0,
+                    call_wall=1000.0,
+                    put_wall=920.0,
+                    max_pain=1000.0,
+                    iv_df_front=self.iv_front,
+                    iv_df_next=pd.DataFrame(),
+                    foreign_regime="Short Covering",
+                    upper_1sd=1015.8,
+                    lower_1sd=1001.0,
+                    foreign_footprint=self.foreign_footprint,
+                    vol_time_series=self.vol_time_series,
+                    volume_profile={"poc": None, "vah": None, "val": None, "valid_days": 0, "warmup_days": 20},
+                    front_dte=91,
+                    front_expiry="30 มี.ค.",
+                    tactical_levels={"sup_1": 1000, "sup_2": 980, "res_1": 1020, "res_2": 1040},
+                    validation_report=loaded,
+                    write_public_index=False,
+                )
+            with open(html_single, "r", encoding="utf-8") as f:
+                hs = f.read()
+
+            self.assertIn("Single-Series: S50H27", hs)
+            self.assertIn('class="exec-kpi-strip"', hs)
+            self.assertEqual(hs.count('class="exec-kpi"'), 4)  # exactly 4 KPI cards (no orphaned 5th card)
+            self.assertIn('class="exec-leg exec-leg-long"', hs)
+            self.assertIn('class="exec-leg exec-leg-short"', hs)
+            self.assertIn('class="exec-guard-bar"', hs)
+            self.assertIn('class="exec-dq-bar"', hs)
+            self.assertIn("End-of-Series Validation (S50Z26 [fixture], n=62, 2026-10-01..2026-12-29)", hs)
+            self.assertIn("CW rev <code>66.7%</code> (t=12)", hs)
+            self.assertIn("MP rev <code>70.0%</code> (t=10)", hs)
+
+            # Dual-series mode with S50M27 metrics & tactical levels
+            m27_res = pd.DataFrame([
+                {"strike": 980.0, "call_oi": 100, "put_oi": 200, "iv": 0.13, "gamma": 0.002,
+                 "call_gex_mb": 0.2, "put_gex_mb": -0.4, "net_gex_mb": -0.2, "cum_gex": -0.2},
+                {"strike": 1000.0, "call_oi": 400, "put_oi": 150, "iv": 0.12, "gamma": 0.003,
+                 "call_gex_mb": 0.9, "put_gex_mb": -0.3, "net_gex_mb": 0.6, "cum_gex": 0.4},
+            ])
+            html_dual = pmr.build_interactive_dashboard(
+                trade_date=self.trade_date,
+                futures_ref=1008.4,
+                front_series="S50H27",
+                next_series="S50M27",
+                res_df=self.res_df,
+                gamma_flip_cum=978.0,
+                call_wall=1000.0,
+                put_wall=920.0,
+                max_pain=1000.0,
+                iv_df_front=self.iv_front,
+                iv_df_next=pd.DataFrame([{"strike": 1000.0, "option_type": "C", "iv": 0.125, "oi": 250}]),
+                foreign_regime="Short Covering",
+                next_ref=1002.0,
+                next_series_info={"series": "S50M27", "settlement": 1002.0, "spread": -6.4, "oi_pct": 18.0, "dte": 181, "expiry": "29 มิ.ย."},
+                next_series_metrics={
+                    "res_df": m27_res, "gamma_flip_val": 988.0, "call_wall": 1000.0, "put_wall": 980.0, "max_pain": 1000.0,
+                    "lower_1sd": 994.0, "upper_1sd": 1010.0,
+                    "tactical_levels": {"sup_1": 990, "sup_2": 975, "res_1": 1015, "res_2": 1030},
+                },
+                front_dte=91,
+                front_expiry="30 มี.ค.",
+                write_public_index=False,
+            )
+            with open(html_dual, "r", encoding="utf-8") as f:
+                hd = f.read()
+
+            self.assertIn("Dual-Series: S50H27 + S50M27", hd)
+            self.assertIn('class="exec-sub-next"', hd)
+            self.assertIn("S50M27 <code>1002.0</code> · ~181d · Spread -6.4", hd)
+            self.assertIn("exec-playbook-next", hd)
+        finally:
+            if os.path.exists(tmp_json_path):
+                os.remove(tmp_json_path)
+
 
 if __name__ == "__main__":
     unittest.main()

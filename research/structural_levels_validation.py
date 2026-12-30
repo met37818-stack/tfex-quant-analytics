@@ -419,7 +419,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--sqlite", help="Path to local SQLite DB (read-only)")
     parser.add_argument("--fixture", action="store_true", help="Run on deterministic synthetic fixture")
     parser.add_argument("--lookback", type=int, default=250, help="Lookback sessions")
-    parser.add_argument("--json", action="store_true", help="Output JSON")
+    parser.add_argument("--series", help="Optional quarterly series filter (e.g. S50Z26)")
+    parser.add_argument("--output", help="Optional path to write JSON validation report artifact")
+    parser.add_argument("--json", action="store_true", help="Output JSON to stdout")
     args = parser.parse_args(argv)
 
     if args.fixture:
@@ -438,10 +440,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             log_df, fut_df, warnings = build_synthetic_fixture()
 
     panel = assemble_panel(log_df, fut_df)
+    target_series = str(args.series).strip().upper() if args.series else None
+    if target_series and not panel.empty:
+        panel = panel[panel["front_series"].astype(str).str.strip().str.upper() == target_series].reset_index(drop=True)
+        if panel.empty:
+            warnings.append(f"No sessions matched --series {target_series}.")
+
     res = analyze(panel)
+    payload = {
+        "series": target_series or "ALL",
+        "generated_at_bkk": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S"),
+        "source": "fixture" if args.fixture else ("sqlite" if args.sqlite else "turso"),
+        "results": res,
+        "warnings": warnings,
+    }
+
+    if args.output:
+        out_path = os.path.abspath(args.output)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        tmp_path = out_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, out_path)
+        print(f"[VALIDATION] Report written to {out_path}", file=sys.stderr)
 
     if args.json:
-        payload = {"results": res, "warnings": warnings}
         try:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         except UnicodeEncodeError:

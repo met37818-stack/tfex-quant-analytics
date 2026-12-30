@@ -2916,6 +2916,22 @@ def _add_non_overlapping_vlines(
     return (max_top_tier, max_bottom_tier)
 
 
+def _load_validation_report_json(path: Optional[str]) -> Optional[dict]:
+    """Load an offline end-of-series validation JSON artifact (zero DB queries)."""
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("results"), dict):
+            print(f"[WARN] Ignoring invalid validation report JSON at {path} (missing 'results' dict).")
+            return None
+        return data
+    except Exception as exc:
+        print(f"[WARN] Could not load validation report JSON at {path}: {exc}")
+        return None
+
+
 def build_interactive_dashboard(
     trade_date: str,
     futures_ref: float,
@@ -2942,6 +2958,8 @@ def build_interactive_dashboard(
     front_dte: int = None,
     front_expiry: str = None,
     generated_at_bkk: str = None,
+    tactical_levels: dict = None,
+    validation_report: dict = None,
 ) -> str:
     """
     Generates a standalone, responsive, mobile-friendly HTML report with 5 independent
@@ -4064,51 +4082,84 @@ def build_interactive_dashboard(
 
     badges_html = f'<div class="status-badges">{"".join(badges_html_parts)}</div>'
 
-    # 0. Executive Summary (synthesized from Charts 1–5 for 10–15 second scan)
-    _es_items: List[Tuple[str, str]] = []
-    _es_range_txt = (
-        f"กรอบ 1-SD <code>{lower_1sd:.1f}–{upper_1sd:.1f}</code> (±<code>{(upper_1sd - lower_1sd) / 2.0:.1f}</code> จุด)"
-        if (lower_1sd is not None and upper_1sd is not None and math.isfinite(float(lower_1sd)) and math.isfinite(float(upper_1sd)))
-        else "กรอบ 1-SD <code>n/a</code>"
+    # 0. Executive Summary (Dark-terminal 4-col KPI strip + Action Playbook + slim DQ bar)
+    _es_has_dual = has_next_panel
+    _es_mode_cls = "exec-mode-dual" if _es_has_dual else "exec-mode-single"
+    _es_mode_txt = (
+        f"Dual-Series: {_esc_html(front_series)} + {_esc_html(next_series)}"
+        if _es_has_dual
+        else f"Single-Series: {_esc_html(front_series)}"
     )
-    _es_dte_txt = f" · DTE ~<code>{int(round(front_dte))}d</code>" if front_dte is not None else ""
-    _es_items.append((
-        "สัญญาหลัก &amp; กรอบ",
-        f"<strong>{_esc_html(front_series)}</strong> <code>{futures_ref:.1f}</code>{_es_dte_txt} · {_es_range_txt}",
-    ))
 
+    # KPI 1: Contract & 1-SD Range
+    _es_range_txt = (
+        f"1-SD <code>{lower_1sd:.1f}–{upper_1sd:.1f}</code> (±<code>{(upper_1sd - lower_1sd) / 2.0:.1f}</code>)"
+        if (lower_1sd is not None and upper_1sd is not None and math.isfinite(float(lower_1sd)) and math.isfinite(float(upper_1sd)))
+        else "1-SD <code>n/a</code>"
+    )
+    _es_dte_txt = f"DTE ~{int(round(front_dte))}d" if front_dte is not None else "DTE n/a"
+    _es_k1_sub = _es_range_txt + f" · {_es_dte_txt}"
+    if _es_has_dual:
+        _n_px_es = float(next_ref) if next_ref is not None else float(
+            next_series_info.get("settlement") if (next_series_info and next_series_info.get("settlement") is not None) else futures_ref
+        )
+        _n_spr_es = next_series_info.get("spread") if next_series_info else None
+        _n_spr_txt = f" · Spread {_n_spr_es:+.1f}" if _n_spr_es is not None else ""
+        _n_dte_es = f" · ~{int(round(_n_dte_top))}d" if _n_dte_top is not None else ""
+        _es_k1_sub += f'<div class="exec-sub-next">{_esc_html(next_series)} <code>{_n_px_es:.1f}</code>{_n_dte_es}{_n_spr_txt}</div>'
+
+    # KPI 2: Foreign Flow & Cost Basis
+    _es_net_cls = "exec-pos" if latest_net >= 0 else "exec-neg"
     _es_cost_short = (
-        f"ใกล้ต้นทุน ({cost_diff:+.1f} จุด · Neutral)"
+        f"ใกล้ต้นทุน ({cost_diff:+.1f} · Neutral)"
         if abs(cost_diff) < cost_basis_deadband
         else (f"เหนือต้นทุน ({cost_diff:+.1f} จุด)" if cost_diff > 0 else f"ต่ำกว่าต้นทุน ({cost_diff:+.1f} จุด)")
     )
-    _es_items.append((
-        "กระแสเงินต่างชาติ",
-        f"<strong>{_esc_html(foreign_regime)}</strong> · ล่าสุด <code>{latest_net:+,}</code> สัญญา · {_es_cost_short}",
-    ))
+    _es_k2_main = f'<span class="{_es_net_cls}">{latest_net:+,}</span> <span class="exec-muted">สัญญา</span>'
+    _es_k2_sub = f"<strong>{_esc_html(foreign_regime)}</strong> · {_es_cost_short}"
 
-    if gamma_flip_cum is not None and math.isfinite(float(gamma_flip_cum)):
+    # KPI 3: Gamma Regime / Flip / OI Walls / Max Pain
+    _es_has_flip = gamma_flip_cum is not None and math.isfinite(float(gamma_flip_cum))
+    if _es_has_flip:
         _es_g_gap = futures_ref - float(gamma_flip_cum)
-        _es_g_lbl = "Positive Gamma (แกว่งในกรอบ)" if _es_g_gap >= 0 else "Negative Gamma (ตามเทรนด์/ผันผวนสูง)"
-        _es_g_txt = f"<strong>{_es_g_lbl}</strong> · Flip <code>{float(gamma_flip_cum):.1f}</code>"
+        _es_g_pos = _es_g_gap >= 0
+        _es_g_cls = "exec-pos" if _es_g_pos else "exec-neg"
+        _es_g_lbl = "Positive Gamma" if _es_g_pos else "Negative Gamma"
+        _es_g_hint = "แกว่งในกรอบ" if _es_g_pos else "ตามเทรนด์"
+        _es_k3_main = f'<span class="{_es_g_cls}">{_es_g_lbl}</span> <span class="exec-muted">({_es_g_hint})</span>'
+        _es_k3_flip = f"Flip <code>{float(gamma_flip_cum):.1f}</code>"
     else:
-        _es_g_txt = "<strong>Gamma Flip n/a</strong>"
+        _es_k3_main = '<span class="exec-muted">Gamma Flip n/a</span>'
+        _es_k3_flip = "Flip <code>n/a</code>"
     _es_opt_txt = _format_opt_wall_summary(call_wall, put_wall, max_pain)
-    _es_items.append((
-        "โครงสร้าง Gamma &amp; OI",
-        f"{_es_g_txt} · Wall (OI) <code>{_esc_html(_es_opt_txt)}</code>",
-    ))
+    _es_k3_sub = f"{_es_k3_flip} · Wall (OI) <code>{_esc_html(_es_opt_txt)}</code>"
+    if _es_has_dual:
+        _n_gf_es = next_series_metrics.get("gamma_flip_val")
+        _n_gf_txt = f"Flip {float(_n_gf_es):.1f}" if (_n_gf_es is not None and math.isfinite(float(_n_gf_es))) else "Flip n/a"
+        _n_opt_es = _format_opt_wall_summary(
+            next_series_metrics.get("call_wall"),
+            next_series_metrics.get("put_wall"),
+            next_series_metrics.get("max_pain"),
+        )
+        _es_k3_sub += f'<div class="exec-sub-next">{_esc_html(next_series)}: {_n_gf_txt} · {_esc_html(_n_opt_es)}</div>'
 
-    _es_vol_parts: List[str] = []
+    # KPI 4: IV vs RV & Skew
+    _es_iv_val = None
+    _es_rv_val = None
+    _es_rv_cov = ""
     if vol_time_series:
         _es_iv_pts = [float(v["atm_iv"]) * 100.0 for v in vol_time_series if v.get("atm_iv") is not None and math.isfinite(float(v["atm_iv"]))]
         _es_rv_pts = [float(v["rv_annualized"]) * 100.0 for v in vol_time_series if _is_qualified_rv(v)]
-        if _es_iv_pts:
-            _es_vol_parts.append(f"ATM IV <code>{_es_iv_pts[-1]:.2f}%</code>")
-        if _es_rv_pts:
-            _es_vol_parts.append(f"RV <code>{_es_rv_pts[-1]:.2f}%</code> ({len(_es_rv_pts)}/{len(vol_time_series)}d)")
-        else:
-            _es_vol_parts.append(f"RV n/a (0/{len(vol_time_series)}d)")
+        _es_iv_val = _es_iv_pts[-1] if _es_iv_pts else None
+        _es_rv_val = _es_rv_pts[-1] if _es_rv_pts else None
+        _es_rv_cov = f"{len(_es_rv_pts)}/{len(vol_time_series)}d"
+    _es_k4_main = (
+        f"IV <code>{_es_iv_val:.1f}%</code> <span class=\"exec-muted\">vs RV "
+        + (f"{_es_rv_val:.1f}% ({_es_rv_cov})</span>" if _es_rv_val is not None else f"n/a ({_es_rv_cov or '0d'})</span>")
+        if _es_iv_val is not None
+        else '<span class="exec-muted">IV / RV n/a</span>'
+    )
+    _es_sk_txt = "Skew n/a"
     if not c_front.empty and not p_front.empty:
         _es_otm_p = p_front[p_front["strike"] < futures_ref]
         _es_otm_c = c_front[c_front["strike"] > futures_ref]
@@ -4116,16 +4167,89 @@ def build_interactive_dashboard(
         _es_avg_c = float(_es_otm_c["iv"].mean() * 100.0) if not _es_otm_c.empty else float(c_front["iv"].mean() * 100.0)
         _es_sk = _es_avg_p - _es_avg_c
         if _es_sk > 1.0:
-            _es_vol_parts.append(f"Skew: Put แพงกว่า <code>+{abs(_es_sk):.2f}%</code>")
+            _es_sk_txt = f"Skew: Put แพงกว่า <code>+{abs(_es_sk):.2f}%</code>"
         elif _es_sk < -1.0:
-            _es_vol_parts.append(f"Skew: Call แพงกว่า <code>+{abs(_es_sk):.2f}%</code>")
+            _es_sk_txt = f"Skew: Call แพงกว่า <code>+{abs(_es_sk):.2f}%</code>"
         else:
-            _es_vol_parts.append(f"Skew สมดุล (<code>{_es_sk:+.2f}%</code>)")
-    _es_items.append((
-        "ความผันผวน &amp; Skew",
-        " · ".join(_es_vol_parts) if _es_vol_parts else "ไม่มีข้อมูล IV/RV ย้อนหลัง",
-    ))
+            _es_sk_txt = f"Skew สมดุล (<code>{_es_sk:+.2f}%</code>)"
+    _es_k4_sub = _es_sk_txt
+    if _es_has_dual and not c_next.empty:
+        _n_atm_row = c_next.iloc[(c_next["strike"] - n_term_ref).abs().argsort()[:1]].iloc[0]
+        _es_k4_sub += f'<div class="exec-sub-next">{_esc_html(next_series)} ATM IV <code>{float(_n_atm_row["iv"]) * 100.0:.2f}%</code></div>'
 
+    # Action Playbook Row (Long / Short + compact No-Trade / Stop-Reverse bar)
+    def _build_es_playbook(
+        ser_lbl: str,
+        tac: Optional[dict],
+        l1sd: Optional[float],
+        u1sd: Optional[float],
+        mp_v: Optional[float],
+        gf_v: Optional[float],
+        dte_v: Optional[int],
+    ) -> Tuple[str, str, str]:
+        if tac is None or not all(tac.get(k) is not None for k in ("sup_1", "sup_2", "res_1", "res_2")):
+            return (
+                '<div class="exec-leg exec-leg-long"><div class="exec-leg-title">🟢 LONG — ' + _esc_html(ser_lbl) + '</div><div class="exec-leg-body">n/a (ยังไม่มีระดับรับ/ต้าน)</div></div>',
+                '<div class="exec-leg exec-leg-short"><div class="exec-leg-title">🔴 SHORT — ' + _esc_html(ser_lbl) + '</div><div class="exec-leg-body">n/a (ยังไม่มีระดับรับ/ต้าน)</div></div>',
+                "<span>⛔ <strong>งดเทรด:</strong> n/a</span><span>🛑 <strong>เลิกสวน:</strong> n/a</span>",
+            )
+        s1, s2 = float(tac["sup_1"]), float(tac["sup_2"])
+        r1, r2 = float(tac["res_1"]), float(tac["res_2"])
+        lo_l, hi_l = min(l1sd if l1sd is not None else s1, s1), max(l1sd if l1sd is not None else s1, s1)
+        lo_s, hi_s = min(r1, u1sd if u1sd is not None else r1 + 3.0), max(r1, u1sd if u1sd is not None else r1 + 3.0)
+        sl_l = s2 if s2 < lo_l else lo_l - 3.0
+        sl_s = max(hi_s + 3.0, r1 + 3.0)
+        tp_l = [t for t in ([r1] + ([float(mp_v)] if (mp_v is not None and abs(float(mp_v) - r1) >= 1.0) else [])) if t > hi_l] or [hi_l + 5.0]
+        tp_s = [t for t in ([s1] + ([lo_l] if abs(s1 - lo_l) >= 1.0 else [])) if t < lo_s] or [lo_s - 5.0]
+        rr_l = " / ".join(_net_rr(t, hi_l, sl_l, side="long") for t in tp_l)
+        rr_s = " / ".join(_net_rr(t, lo_s, sl_s, side="short") for t in tp_s)
+        near_tag = ' <span class="exec-flag-warn">ใกล้หมดอายุ · ครึ่งไม้</span>' if (dte_v is not None and int(round(dte_v)) <= 5) else ""
+        low_rr_l = ' <span class="exec-flag-warn">⚠️ RR ต่ำ</span>' if _has_low_rr("long", lo_l, hi_l, sl_l, tp_l) else ""
+        low_rr_s = ' <span class="exec-flag-warn">⚠️ RR ต่ำ</span>' if _has_low_rr("short", lo_s, hi_s, sl_s, tp_s) else ""
+        long_html = (
+            f'<div class="exec-leg exec-leg-long">'
+            f'<div class="exec-leg-title">🟢 LONG · {_esc_html(ser_lbl)}{near_tag}{low_rr_l}</div>'
+            f'<div class="exec-leg-body">โซน <code>{lo_l:.1f}–{hi_l:.1f}</code> · SL <code>&lt;{sl_l:.0f}</code> · TP <code>{" / ".join(f"{t:.0f}" for t in tp_l)}</code> · RR <code>{rr_l}</code></div>'
+            f'</div>'
+        )
+        short_html = (
+            f'<div class="exec-leg exec-leg-short">'
+            f'<div class="exec-leg-title">🔴 SHORT · {_esc_html(ser_lbl)}{near_tag}{low_rr_s}</div>'
+            f'<div class="exec-leg-body">โซน <code>{lo_s:.1f}–{hi_s:.1f}</code> · SL <code>&gt;{sl_s:.0f}</code> · TP <code>{" / ".join(f"{t:.0f}" for t in tp_s)}</code> · RR <code>{rr_s}</code></div>'
+            f'</div>'
+        )
+        gf_flip_txt = f"ปิด &lt;{float(gf_v):.1f}" if (gf_v is not None and math.isfinite(float(gf_v))) else "ยังไม่ทราบ GFlip"
+        guard_html = (
+            f'<span>⛔ <strong>งดเทรดถ้า:</strong> เปิดกระโดด &gt;{r1:.0f} หรือ &lt;{s1:.0f} (กรองก่อนเข้า)</span>'
+            f'<span>🛑 <strong>เลิกสวนถ้า:</strong> หลุด {s2:.0f}–{r2:.0f} | {gf_flip_txt} (ผิดทาง/เปลี่ยนโหมด)</span>'
+        )
+        return long_html, short_html, guard_html
+
+    _es_tac = tactical_levels
+    if _es_tac is None and not res_df.empty and call_wall is not None and put_wall is not None:
+        try:
+            _es_tac = resolve_tactical_levels(res_df, futures_ref, call_wall, put_wall)
+        except Exception:
+            _es_tac = None
+
+    _es_long_html, _es_short_html, _es_guard_html = _build_es_playbook(
+        front_series, _es_tac, lower_1sd, upper_1sd, max_pain, gamma_flip_cum, front_dte
+    )
+
+    _es_next_play_html = ""
+    if _es_has_dual and next_series_metrics.get("tactical_levels"):
+        _nl, _ns, _ = _build_es_playbook(
+            next_series,
+            next_series_metrics.get("tactical_levels"),
+            next_series_metrics.get("lower_1sd"),
+            next_series_metrics.get("upper_1sd"),
+            next_series_metrics.get("max_pain"),
+            next_series_metrics.get("gamma_flip_val"),
+            _n_dte_top,
+        )
+        _es_next_play_html = f'<div class="exec-playbook-row exec-playbook-next">{_nl}{_ns}</div>'
+
+    # Slim bottom data-quality bar (no orphaned 5th card)
     _es_warns: List[str] = []
     if is_stale_eod:
         _es_warns.append(f"EOD เก่า ({_esc_html(trade_date)})")
@@ -4135,22 +4259,69 @@ def build_interactive_dashboard(
         _es_warns.append("ขาด: " + _esc_html(" · ".join(missing_dq)))
     if total_iv_dropped > 0:
         _es_warns.append(f"ตัด IV สภาพคล่องต่ำ {total_iv_dropped} จุด")
-    if _es_warns:
-        _es_items.append((
-            "ข้อควรระวังข้อมูล",
-            " | ".join(_es_warns),
-        ))
-
-    _es_grid_html = "".join(
-        f'<div class="exec-item"><div class="exec-label">{lbl}</div><div class="exec-val">{val}</div></div>'
-        for lbl, val in _es_items
+    _es_dq_html = (
+        f'<div class="exec-dq-bar">⚠️ <strong>หมายเหตุข้อมูล:</strong> {" | ".join(_es_warns)}</div>'
+        if _es_warns
+        else ""
     )
+
+    # Optional offline End-of-Series Validation note (loaded from --report-json, zero Turso queries)
+    _es_val_html = ""
+    if isinstance(validation_report, dict) and isinstance(validation_report.get("results"), dict):
+        _vr = validation_report["results"]
+        _vr_ser = _esc_html(validation_report.get("series") or "ALL")
+        _vr_n = int(_vr.get("n_sessions") or 0)
+        _vr_dr = _vr.get("date_range") or []
+        _vr_date_txt = f"{_esc_html(_vr_dr[0])}..{_esc_html(_vr_dr[1])}" if len(_vr_dr) == 2 else _esc_html(validation_report.get("generated_at_bkk") or "n/a")
+        _vr_eff = _vr.get("effectiveness") or {}
+        _vr_parts: List[str] = []
+        for _k, _lbl in (("call_wall", "CW"), ("put_wall", "PW"), ("gamma_flip", "GF"), ("max_pain", "MP")):
+            _info = _vr_eff.get(_k) or {}
+            if _info.get("reversal_rate_pct") is not None:
+                _vr_parts.append(f"{_lbl} rev <code>{_info['reversal_rate_pct']}%</code> (t={_info.get('touched', 0)})")
+        _vr_detail = " · ".join(_vr_parts) if _vr_parts else "ไม่มีข้อมูล touch/reversal"
+        _vr_src = " [fixture]" if validation_report.get("source") == "fixture" else ""
+        _es_val_html = (
+            f'<div class="exec-val-note">📊 <strong>End-of-Series Validation ({_vr_ser}{_vr_src}, '
+            f'n={_vr_n}, {_vr_date_txt}):</strong> {_vr_detail}</div>'
+        )
+
     exec_summary_html = f"""
         <section class="exec-summary-card" id="exec-summary-card">
-            <h2 class="exec-title">0. Executive Summary</h2>
-            <div class="exec-summary-grid">
-                {_es_grid_html}
+            <div class="exec-head">
+                <h2 class="exec-title">0. Executive Summary</h2>
+                <span class="exec-mode-pill {_es_mode_cls}">{_es_mode_txt}</span>
             </div>
+            <div class="exec-kpi-strip">
+                <div class="exec-kpi">
+                    <div class="exec-label">สัญญาหลัก &amp; กรอบ 1-SD</div>
+                    <div class="exec-kpi-main">{_esc_html(front_series)} <code>{futures_ref:.1f}</code></div>
+                    <div class="exec-kpi-sub">{_es_k1_sub}</div>
+                </div>
+                <div class="exec-kpi">
+                    <div class="exec-label">กระแสเงินต่างชาติ</div>
+                    <div class="exec-kpi-main">{_es_k2_main}</div>
+                    <div class="exec-kpi-sub">{_es_k2_sub}</div>
+                </div>
+                <div class="exec-kpi">
+                    <div class="exec-label">โครงสร้าง Gamma &amp; OI</div>
+                    <div class="exec-kpi-main">{_es_k3_main}</div>
+                    <div class="exec-kpi-sub">{_es_k3_sub}</div>
+                </div>
+                <div class="exec-kpi">
+                    <div class="exec-label">ความผันผวน &amp; Skew</div>
+                    <div class="exec-kpi-main">{_es_k4_main}</div>
+                    <div class="exec-kpi-sub">{_es_k4_sub}</div>
+                </div>
+            </div>
+            <div class="exec-playbook-row">
+                {_es_long_html}
+                {_es_short_html}
+            </div>
+            {_es_next_play_html}
+            <div class="exec-guard-bar">{_es_guard_html}</div>
+            {_es_dq_html}
+            {_es_val_html}
         </section>"""
 
     if has_next_panel:
@@ -4374,50 +4545,167 @@ def build_interactive_dashboard(
             }}
         }}
         .exec-summary-card {{
-            background: linear-gradient(135deg, #162336 0%, #1A2B42 100%);
-            border: 1px solid #2D4A6A;
-            border-left: 4px solid #00E5FF;
+            background: linear-gradient(135deg, #131D2D 0%, #172438 100%);
+            border: 1px solid #2A3F5B;
+            border-top: 3px solid #00E5FF;
             border-radius: 12px;
-            padding: 16px 20px;
+            padding: 16px 18px;
             margin-bottom: 24px;
-            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+        }}
+        .exec-head {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 12px;
         }}
         .exec-title {{
-            margin: 0 0 12px;
+            margin: 0;
             font-size: 1.05rem;
             font-weight: 700;
             color: #00E5FF;
         }}
-        .exec-summary-grid {{
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-            gap: 10px 14px;
+        .exec-mode-pill {{
+            font-size: 0.74rem;
+            font-weight: 700;
+            padding: 2px 10px;
+            border-radius: 999px;
+            border: 1px solid #334155;
         }}
-        .exec-item {{
-            background-color: #101A28;
-            border: 1px solid #24364E;
+        .exec-mode-single {{
+            background-color: #0F2744;
+            color: #93C5FD;
+            border-color: #1D4ED8;
+        }}
+        .exec-mode-dual {{
+            background-color: #21183A;
+            color: #D8B4FE;
+            border-color: #7C3AED;
+        }}
+        .exec-kpi-strip {{
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 10px;
+            margin-bottom: 10px;
+        }}
+        @media (max-width: 1024px) {{
+            .exec-kpi-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+        }}
+        @media (max-width: 600px) {{
+            .exec-kpi-strip {{ grid-template-columns: minmax(0, 1fr); }}
+        }}
+        .exec-kpi {{
+            background-color: #0E1724;
+            border: 1px solid #223247;
             border-radius: 8px;
             padding: 10px 12px;
         }}
         .exec-label {{
-            font-size: 0.74rem;
+            font-size: 0.72rem;
             font-weight: 700;
             color: #94A3B8;
-            margin-bottom: 3px;
+            margin-bottom: 4px;
             text-transform: uppercase;
             letter-spacing: 0.3px;
         }}
-        .exec-val {{
-            font-size: 0.88rem;
-            color: #E2E8F0;
-            line-height: 1.45;
+        .exec-kpi-main {{
+            font-size: 0.98rem;
+            font-weight: 700;
+            color: #F8FAFC;
+            margin-bottom: 3px;
         }}
-        .exec-val code {{
+        .exec-kpi-sub {{
+            font-size: 0.79rem;
+            color: #CBD5E1;
+            line-height: 1.4;
+        }}
+        .exec-sub-next {{
+            margin-top: 4px;
+            padding-top: 4px;
+            border-top: 1px dashed #24364E;
+            color: #D8B4FE;
+            font-size: 0.75rem;
+        }}
+        .exec-pos {{ color: #34D399; }}
+        .exec-neg {{ color: #FB7185; }}
+        .exec-muted {{ color: #94A3B8; font-weight: 500; font-size: 0.84rem; }}
+        .exec-playbook-row {{
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+            margin-bottom: 8px;
+        }}
+        .exec-playbook-next {{
+            opacity: 0.92;
+        }}
+        @media (max-width: 720px) {{
+            .exec-playbook-row {{ grid-template-columns: minmax(0, 1fr); }}
+        }}
+        .exec-leg {{
+            background-color: #0F1A29;
+            border: 1px solid #23354C;
+            border-radius: 8px;
+            padding: 9px 12px;
+        }}
+        .exec-leg-long {{ border-left: 3px solid #10B981; }}
+        .exec-leg-short {{ border-left: 3px solid #EF4444; }}
+        .exec-leg-title {{
+            font-size: 0.8rem;
+            font-weight: 700;
+            color: #F1F5F9;
+            margin-bottom: 3px;
+        }}
+        .exec-leg-body {{
+            font-size: 0.82rem;
+            color: #CBD5E1;
+        }}
+        .exec-flag-warn {{
+            font-size: 0.71rem;
+            color: #FCD34D;
+            background-color: #3A250A;
+            border: 1px solid #B45309;
+            border-radius: 999px;
+            padding: 1px 6px;
+            margin-left: 4px;
+            font-weight: 600;
+        }}
+        .exec-guard-bar {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px 20px;
+            background-color: #0D1623;
+            border: 1px solid #223247;
+            border-radius: 7px;
+            padding: 7px 12px;
+            font-size: 0.79rem;
+            color: #CBD5E1;
+        }}
+        .exec-dq-bar {{
+            margin-top: 8px;
+            background-color: rgba(58, 37, 10, 0.55);
+            border: 1px solid #B45309;
+            border-radius: 7px;
+            padding: 6px 12px;
+            font-size: 0.77rem;
+            color: #FDE68A;
+        }}
+        .exec-val-note {{
+            margin-top: 8px;
+            background-color: #102033;
+            border: 1px solid #1E3A5F;
+            border-radius: 7px;
+            padding: 6px 12px;
+            font-size: 0.77rem;
+            color: #BAE6FD;
+        }}
+        .exec-summary-card code {{
             background-color: #1B283C;
             color: #7DD3FC;
             padding: 1px 5px;
             border-radius: 4px;
-            font-size: 0.82rem;
+            font-size: 0.8rem;
         }}
         .chart-card {{
             background-color: #162030;
@@ -4529,7 +4817,13 @@ def build_interactive_dashboard(
 # CORE WORKFLOW ORCHESTRATOR
 # ==============================================================================
 
-def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mode: bool = False):
+def run_premarket_radar(
+    force: bool = False,
+    no_telegram: bool = False,
+    test_mode: bool = False,
+    report_json: Optional[str] = None,
+):
+    validation_report = _load_validation_report_json(report_json)
     """Main execution pipeline."""
     start_time = datetime.datetime.now(BKK_TZ)
     print("=" * 75)
@@ -5473,6 +5767,8 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
         front_dte=(expiry_front - t_0_dt).days,
         front_expiry=_short_thai_date(expiry_front),
         generated_at_bkk=datetime.datetime.now(BKK_TZ).strftime("%H:%M"),
+        tactical_levels=tactical_levels,
+        validation_report=validation_report,
     )
     print(f"[CHART] Interactive Plotly report generated: {html_file}")
 
@@ -5611,6 +5907,12 @@ if __name__ == "__main__":
     parser.add_argument("--force", action="store_true", help="Force run ignoring duplicate trade_date guard")
     parser.add_argument("--no-telegram", action="store_true", help="Skip sending Telegram notification")
     parser.add_argument("--test", action="store_true", help="Run in test mode with sample SET50 quant data")
+    parser.add_argument("--report-json", help="Optional offline end-of-series validation JSON artifact to display in Executive Summary (zero DB queries)")
     args = parser.parse_args()
 
-    run_premarket_radar(force=args.force, no_telegram=args.no_telegram, test_mode=args.test)
+    run_premarket_radar(
+        force=args.force,
+        no_telegram=args.no_telegram,
+        test_mode=args.test,
+        report_json=args.report_json,
+    )
