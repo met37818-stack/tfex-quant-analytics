@@ -502,7 +502,9 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
             self.assertIn("IV <code>11.7%</code>", html_out)
             self.assertIn("vs แกว่งจริง 9.9% (1/2d)", html_out)
             self.assertIn("1000.0–1002.6", html_out)
+            self.assertNotIn("1000.0–1001.0", html_out)
             self.assertIn("1:1.3 / 1:1.7", html_out)
+            self.assertNotIn("1:1.6", html_out)
         finally:
             if os.path.exists(html_path):
                 os.remove(html_path)

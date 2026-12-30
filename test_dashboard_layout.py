@@ -996,12 +996,21 @@ class TestDashboardLayout(unittest.TestCase):
             self.assertIn("รวมวันเปลี่ยนซีรีส์ 2 วัน", arch_sec)
             self.assertIn("จาก DB 90 วัน", arch_sec)
 
-            # Collapsed glossary <details> (no open attribute)
+            # Collapsed glossary <details> (no open attribute) mapped directly to visible Thai columns, no rho bullet
             self.assertIn('<details class="archive-glossary" id="archive-glossary">', arch_sec)
-            self.assertIn("ดูคำอธิบายศัพท์สถิติ", arch_sec)
-            self.assertIn("Front-month only", arch_sec)
-            self.assertIn("Pearson correlation", arch_sec)
-            self.assertIn("Spearman rank correlation", arch_sec)
+            glossary_sec = arch_sec.split('id="archive-glossary"', 1)[1].split("</details>", 1)[0]
+            self.assertIn("ดูคำอธิบายคอลัมน์ในตาราง", glossary_sec)
+            self.assertIn("Front-month only", glossary_sec)
+            for col_lbl in (
+                "จำนวนวัน (<code>n</code>)",
+                "วันเปลี่ยนซีรีส์",
+                "จุดเปลี่ยนเกม vs จุดดึงราคา (<code>r</code>)",
+                "แตะแล้วเด้ง / ทะลุ (<code>t</code>)",
+                "ความน่าเชื่อถือ",
+            ):
+                self.assertIn(col_lbl, glossary_sec)
+            self.assertNotIn("rho", glossary_sec.lower())
+            self.assertNotIn("spearman", glossary_sec.lower())
 
             # Executive Summary note picks latest live report (S50H27) with plain-Thai small-n warning
             es_sec = html.split('id="exec-summary-card"', 1)[1].split('id="chart-card-1"', 1)[0]
