@@ -14,7 +14,63 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate-expired-series:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Detect expired unvalidated S50 series (zero Turso queries)
+        id: detect
+        run: |
+          DUE_SERIES=$(python research/structural_levels_validation.py --detect-expired --reports-dir research/reports)
+          echo "due_series=${DUE_SERIES}" >> "$GITHUB_OUTPUT"
+          if [ -z "$DUE_SERIES" ]; then
+            echo "[AUTO-VAL] No expired unvalidated series due; skipping Turso query."
+          else
+            echo "[AUTO-VAL] Expired unvalidated series detected: ${DUE_SERIES}"
+          fi
+
+      - name: Generate and commit end-of-series validation JSON
+        if: steps.detect.outputs.due_series != ''
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          DUE_SERIES: ${{ steps.detect.outputs.due_series }}
+        run: |
+          OUT_PATH="research/reports/${DUE_SERIES}_validation.json"
+          python research/structural_levels_validation.py --series "${DUE_SERIES}" --lookback 250 --output "${OUT_PATH}"
+          if ! python research/structural_levels_validation.py --verify-committable "${OUT_PATH}"; then
+            echo "[AUTO-VAL] Skipping commit: report is empty, invalid, or marked as fixture/synthetic."
+            rm -f "${OUT_PATH}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${OUT_PATH}"
+          if git diff --cached --quiet; then
+            echo "[AUTO-VAL] No changes to commit."
+            exit 0
+          fi
+          git commit -m "data: auto-archive ${DUE_SERIES} end-of-series validation report"
+          git push origin HEAD:main
+
   run-radar:
+    needs: validate-expired-series
+    if: always()
     permissions:
       contents: read
     runs-on: ubuntu-latest

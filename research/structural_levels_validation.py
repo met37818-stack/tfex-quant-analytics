@@ -413,6 +413,65 @@ def print_report(res: Dict[str, Any], warnings: List[str]) -> None:
             print(f"  - {w}")
 
 
+def detect_expired_unvalidated_series(
+    ref_date: datetime.date,
+    reports_dir: str = "research/reports",
+    max_age_days: int = 45,
+) -> Optional[str]:
+    """
+    Check recent quarterly S50[HMUZ]YY contracts with ZERO DB queries.
+    Returns the most recently expired series code if (ref_date > expiry_date),
+    (ref_date - expiry_date).days <= max_age_days, and
+    <reports_dir>/<SERIES>_validation.json does not yet exist; else None.
+    """
+    month_codes = ((3, "H"), (6, "M"), (9, "U"), (12, "Z"))
+    candidates: List[Tuple[datetime.date, str]] = []
+    for yr in (ref_date.year - 1, ref_date.year):
+        for month, code in month_codes:
+            series = f"S50{code}{str(yr)[-2:]}"
+            exp = _approx_expiry_date(series)
+            if exp is None:
+                continue
+            age = (ref_date - exp).days
+            if 0 < age <= max_age_days:
+                candidates.append((exp, series))
+
+    if not candidates:
+        return None
+
+    # Prefer the most recently expired contract
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    for _, series in candidates:
+        report_path = os.path.join(reports_dir, f"{series}_validation.json")
+        if not os.path.exists(report_path):
+            return series
+    return None
+
+
+def is_committable_report(path: str) -> bool:
+    """
+    Validate that a generated validation JSON artifact is non-empty, live (not fixture/synthetic),
+    and safe to commit to research/reports/.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("source", "")).strip().lower() == "fixture":
+        return False
+    warnings = data.get("warnings") or []
+    if any(("fixture" in str(w).lower()) or ("synthetic" in str(w).lower()) for w in warnings):
+        return False
+    results = data.get("results")
+    if not isinstance(results, dict):
+        return False
+    n_sessions = results.get("n_sessions")
+    return isinstance(n_sessions, int) and n_sessions > 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Offline structural levels validation (read-only)")
@@ -422,22 +481,48 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--series", help="Optional quarterly series filter (e.g. S50Z26)")
     parser.add_argument("--output", help="Optional path to write JSON validation report artifact")
     parser.add_argument("--json", action="store_true", help="Output JSON to stdout")
+    parser.add_argument("--detect-expired", action="store_true", help="Zero-DB-query mode: print latest expired unvalidated S50 series or nothing")
+    parser.add_argument("--ref-date", help="Optional YYYY-MM-DD reference date for --detect-expired (defaults to today ICT)")
+    parser.add_argument("--reports-dir", default="research/reports", help="Directory containing <SERIES>_validation.json files")
+    parser.add_argument("--max-age-days", type=int, default=45, help="Max days after expiry to auto-detect unvalidated series")
+    parser.add_argument("--verify-committable", help="Exit 0 iff the given JSON report is non-empty and non-fixture")
     args = parser.parse_args(argv)
+
+    if args.verify_committable:
+        return 0 if is_committable_report(args.verify_committable) else 1
+
+    if args.detect_expired:
+        if args.ref_date:
+            ref_dt = datetime.date.fromisoformat(args.ref_date)
+        else:
+            ref_dt = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7))).date()
+        due_series = detect_expired_unvalidated_series(
+            ref_date=ref_dt,
+            reports_dir=args.reports_dir,
+            max_age_days=args.max_age_days,
+        )
+        if due_series:
+            print(due_series)
+        return 0
 
     if args.fixture:
         log_df, fut_df, warnings = build_synthetic_fixture()
+        used_source = "fixture"
     elif args.sqlite:
         runner = _make_sqlite_runner(args.sqlite)
         log_df, fut_df, warnings = load_from_db(runner, args.lookback)
+        used_source = "sqlite"
     else:
         url = os.environ.get("TURSO_DATABASE_URL") or os.environ.get("TURSO_PIPELINE_URL")
         token = os.environ.get("TURSO_AUTH_TOKEN") or os.environ.get("TURSO_TOKEN")
         if url and token:
             runner = _make_turso_runner(url, token)
             log_df, fut_df, warnings = load_from_db(runner, args.lookback)
+            used_source = "turso"
         else:
             print("No Turso credentials found in environment; falling back to --fixture dry-run.", file=sys.stderr)
             log_df, fut_df, warnings = build_synthetic_fixture()
+            used_source = "fixture"
 
     panel = assemble_panel(log_df, fut_df)
     target_series = str(args.series).strip().upper() if args.series else None
@@ -450,7 +535,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     payload = {
         "series": target_series or "ALL",
         "generated_at_bkk": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S"),
-        "source": "fixture" if args.fixture else ("sqlite" if args.sqlite else "turso"),
+        "source": used_source,
         "results": res,
         "warnings": warnings,
     }
