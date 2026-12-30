@@ -196,6 +196,65 @@ class TestCriticalFixes(unittest.TestCase):
             self._run_with_mocks(_make_sql_mock(options_rows=options_rows))
         self.assertEqual(ctx.exception.code, 1)
 
+    def test_expiry_day_zero_iv_rolls_forward_to_next_series(self):
+        # 2026-12-29 is S50Z26 expiry (DTE=0): S50Z26 has 0 solvable IVs, S50H27 is active & solvable
+        base_mock = _make_sql_mock(
+            futures_rows=[
+                ["S50Z26", 920.0, 5000, 10000],
+                ["S50H27", 915.0, 40000, 250000],
+            ],
+            options_rows=[
+                ["S50Z26C920", "S50Z26", "C", 920.0, 0.0, 1500, 10],
+                ["S50Z26P920", "S50Z26", "P", 920.0, 0.0, 1200, 10],
+                ["S50H27C900", "S50H27", "C", 900.0, 32.0, 3000, 200],
+                ["S50H27P900", "S50H27", "P", 900.0, 15.0, 3500, 250],
+                ["S50H27C920", "S50H27", "C", 920.0, 20.0, 4000, 300],
+                ["S50H27P920", "S50H27", "P", 920.0, 24.0, 3800, 280],
+            ],
+        )
+
+        def expiry_sql(url, tok, sql, args=None, **kwargs):
+            s = " ".join(sql.split())
+            if "MAX(trade_date)" in s:
+                return (["max_d"], [["2026-12-29"]])
+            if "DISTINCT trade_date" in s:
+                return (["trade_date"], [["2026-12-29"], ["2026-12-28"]])
+            if "FROM eod_thor_rates" in s:
+                return (["trade_date", "thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"],
+                        [["2026-12-29", 1.5, 1.5, 1.5, 1.5]])
+            return base_mock(url, tok, sql, args, **kwargs)
+
+        out = self._run_with_mocks(expiry_sql)
+        self.assertIn("Rolling active analysis forward to S50H27", out)
+        self.assertIn("PRE-MARKET QUANT RADAR COMPLETED SUCCESSFULLY", out)
+
+    def test_expiry_day_zero_iv_without_next_iv_degrades_gracefully(self):
+        # 2026-12-29 is S50Z26 expiry (DTE=0): neither S50Z26 nor S50H27 has solvable IV
+        base_mock = _make_sql_mock(
+            futures_rows=[
+                ["S50Z26", 920.0, 5000, 10000],
+            ],
+            options_rows=[
+                ["S50Z26C920", "S50Z26", "C", 920.0, 0.0, 1500, 10],
+                ["S50Z26P920", "S50Z26", "P", 920.0, 0.0, 1200, 10],
+            ],
+        )
+
+        def expiry_sql(url, tok, sql, args=None, **kwargs):
+            s = " ".join(sql.split())
+            if "MAX(trade_date)" in s:
+                return (["max_d"], [["2026-12-29"]])
+            if "DISTINCT trade_date" in s:
+                return (["trade_date"], [["2026-12-29"], ["2026-12-28"]])
+            if "FROM eod_thor_rates" in s:
+                return (["trade_date", "thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"],
+                        [["2026-12-29", 1.5, 1.5, 1.5, 1.5]])
+            return base_mock(url, tok, sql, args, **kwargs)
+
+        out = self._run_with_mocks(expiry_sql)
+        self.assertIn("Continuing with neutral GEX and OI-only walls", out)
+        self.assertIn("PRE-MARKET QUANT RADAR COMPLETED SUCCESSFULLY", out)
+
 
 if __name__ == "__main__":
     unittest.main()

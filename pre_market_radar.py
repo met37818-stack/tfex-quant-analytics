@@ -4822,58 +4822,164 @@ def run_premarket_radar(force: bool = False, no_telegram: bool = False, test_mod
     # Compute structural walls & Max Pain from all front_opts strikes BEFORE filtering NaN-IV strikes.
     call_wall, put_wall, max_pain, oi_df = compute_structural_walls_and_max_pain(front_opts)
 
-    gex_records = []
-    skipped_gex_strikes = 0
-    front_opt_types = front_opts["option_type"].astype(str).str.strip().str.upper()
-    for k in strikes_front:
-        c_item = front_opts[(front_opts["strike"] == k) & (front_opt_types == "C")]
-        p_item = front_opts[(front_opts["strike"] == k) & (front_opt_types == "P")]
+    def _build_front_gex_records(
+        opts_s: pd.DataFrame,
+        strikes_s: List[float],
+        ref_s: float,
+        t_s: float,
+        r_s: float,
+    ) -> Tuple[List[dict], int]:
+        records: List[dict] = []
+        skipped = 0
+        opt_types_s = opts_s["option_type"].astype(str).str.strip().str.upper()
+        for k in strikes_s:
+            c_item = opts_s[(opts_s["strike"] == k) & (opt_types_s == "C")]
+            p_item = opts_s[(opts_s["strike"] == k) & (opt_types_s == "P")]
 
-        c_oi = _safe_int(c_item["oi"].values[0]) if len(c_item) else 0
-        p_oi = _safe_int(p_item["oi"].values[0]) if len(p_item) else 0
+            c_oi = _safe_int(c_item["oi"].values[0]) if len(c_item) else 0
+            p_oi = _safe_int(p_item["oi"].values[0]) if len(p_item) else 0
 
-        c_iv = c_item["iv"].values[0] if len(c_item) else None
-        p_iv = p_item["iv"].values[0] if len(p_item) else None
+            c_iv = c_item["iv"].values[0] if len(c_item) else None
+            p_iv = p_item["iv"].values[0] if len(p_item) else None
 
-        valid_k_ivs = [x for x in [c_iv, p_iv] if x is not None and not np.isnan(x)]
-        if not valid_k_ivs:
-            skipped_gex_strikes += 1
-            # Preserve strike OI for tactical levels and Chart 5 with neutral GEX.
-            gex_records.append({
+            valid_k_ivs = [x for x in [c_iv, p_iv] if x is not None and not np.isnan(x)]
+            if not valid_k_ivs:
+                skipped += 1
+                # Preserve strike OI for tactical levels and Chart 5 with neutral GEX.
+                records.append({
+                    "strike": k,
+                    "call_oi": c_oi,
+                    "put_oi": p_oi,
+                    "iv": float("nan"),
+                    "gamma": 0.0,
+                    "call_gex_mb": 0.0,
+                    "put_gex_mb": 0.0,
+                    "net_gex_mb": 0.0,
+                })
+                continue
+            sigma_k = float(np.mean(valid_k_ivs))
+
+            greeks = calculate_black76_greeks(ref_s, k, t_s, r_s, sigma_k, "C")
+            gamma_k = greeks["gamma"]
+
+            # GEX (Million THB per 1-point move: MB/pt)
+            call_gex = gamma_k * c_oi * CONTRACT_MULTIPLIER / 1e6
+            put_gex = -gamma_k * p_oi * CONTRACT_MULTIPLIER / 1e6
+            net_gex = call_gex + put_gex
+
+            records.append({
                 "strike": k,
                 "call_oi": c_oi,
                 "put_oi": p_oi,
-                "iv": float("nan"),
-                "gamma": 0.0,
-                "call_gex_mb": 0.0,
-                "put_gex_mb": 0.0,
-                "net_gex_mb": 0.0,
+                "iv": sigma_k,
+                "gamma": gamma_k,
+                "call_gex_mb": call_gex,
+                "put_gex_mb": put_gex,
+                "net_gex_mb": net_gex,
             })
-            continue
-        sigma_k = float(np.mean(valid_k_ivs))
+        return records, skipped
 
-        greeks = calculate_black76_greeks(futures_ref, k, T_front, r_rf, sigma_k, "C")
-        gamma_k = greeks["gamma"]
-
-        # GEX (Million THB per 1-point move: MB/pt)
-        call_gex = gamma_k * c_oi * CONTRACT_MULTIPLIER / 1e6
-        put_gex = -gamma_k * p_oi * CONTRACT_MULTIPLIER / 1e6
-        net_gex = call_gex + put_gex
-
-        gex_records.append({
-            "strike": k,
-            "call_oi": c_oi,
-            "put_oi": p_oi,
-            "iv": sigma_k,
-            "gamma": gamma_k,
-            "call_gex_mb": call_gex,
-            "put_gex_mb": put_gex,
-            "net_gex_mb": net_gex
-        })
+    gex_records, skipped_gex_strikes = _build_front_gex_records(
+        front_opts, strikes_front, futures_ref, T_front, r_rf
+    )
 
     if not gex_records or skipped_gex_strikes == len(strikes_front):
-        print(f"[ERROR] Failed to solve implied volatility for any strike in {front_series} on {t_0} (skipped {skipped_gex_strikes} strikes).")
-        sys.exit(1)
+        raw_front_dte = (expiry_front - t_0_dt).days
+        if raw_front_dte <= 0:
+            next_has_iv = (
+                next_series != front_series
+                and not next_opts.empty
+                and next_opts["iv"].notnull().any()
+            )
+            if next_has_iv:
+                expired_series = front_series
+                print(
+                    f"[WARN] Front series {expired_series} is at expiry (DTE={raw_front_dte}) on {t_0} "
+                    f"with 0 solvable IV strikes ({skipped_gex_strikes} skipped). "
+                    f"Rolling active analysis forward to {next_series}."
+                )
+                front_series = next_series
+                futures_ref = next_ref
+                expiry_front = expiry_next
+                days_to_exp_front = days_to_exp_next
+                T_front = T_next
+                r_rf_front = r_rf_next
+                tenor_front = tenor_next
+                r_rf = r_rf_next
+                thor_rate = r_rf_next
+                front_opts = next_opts.copy()
+
+                # Shift next_series to the following quarterly contract if present
+                if len(quarterly_series) > 2 and quarterly_series[2] in futures_dict:
+                    next_series = quarterly_series[2]
+                    next_ref = futures_dict[next_series]["settlement"]
+                    expiry_next = get_series_expiry_date(next_series, t_0_dt)
+                    days_to_exp_next = max(0.5, (expiry_next - t_0_dt).days)
+                    T_next = days_to_exp_next / 365.0
+                    try:
+                        r_rf_next, tenor_next = select_dynamic_thor_rate(thor_dict, int(days_to_exp_next))
+                    except ValueError as exc:
+                        print(f"[THOR] Warning: {exc}; falling back to default r=0.015 (1.50%).")
+                        r_rf_next, tenor_next = 0.015, "FALLBACK"
+                    _n_oi = futures_dict[next_series]["oi"]
+                    _total_q_oi_active = sum(futures_dict[s]["oi"] for s in quarterly_series[1:])
+                    next_series_info = {
+                        "series": next_series,
+                        "settlement": next_ref,
+                        "spread": next_ref - futures_ref,
+                        "oi": _n_oi,
+                        "oi_pct": (_n_oi / _total_q_oi_active * 100.0) if _total_q_oi_active > 0 else None,
+                        "dte": (expiry_next - t_0_dt).days,
+                        "expiry": _short_thai_date(expiry_next),
+                    }
+                    next_opts = _filter_options_series(opts_df, next_series)
+                    _n_iv_list = []
+                    for _, opt in next_opts.iterrows():
+                        if opt["strike"] is None or opt["option_type"] is None:
+                            _n_iv_list.append(None)
+                            continue
+                        raw_p = opt["settlement_price"]
+                        p = float(raw_p) if raw_p is not None and math.isfinite(float(raw_p)) else 0.0
+                        k = float(opt["strike"])
+                        otype = str(opt["option_type"]).strip().upper()
+                        _n_iv_list.append(calculate_implied_vol(p, next_ref, k, T_next, r_rf_next, otype))
+                    next_opts["iv"] = _n_iv_list
+                else:
+                    next_series = front_series
+                    next_series_info = None
+                    next_opts = pd.DataFrame(columns=front_opts.columns)
+
+                strikes_front = sorted(front_opts["strike"].dropna().astype(float).unique())
+                atm_strike = min(strikes_front, key=lambda k: abs(k - futures_ref))
+                atm_records = front_opts[(front_opts["strike"] == atm_strike) & (front_opts["iv"].notnull())]
+                if not atm_records.empty:
+                    atm_iv = float(atm_records["iv"].mean())
+                else:
+                    valid_ivs = front_opts[front_opts["iv"].notnull()]["iv"]
+                    atm_iv = float(valid_ivs.mean()) if not valid_ivs.empty else None
+
+                if atm_iv is not None and atm_iv > 0:
+                    expected_move_1d = futures_ref * (atm_iv / math.sqrt(252.0))
+                    upper_1sd = futures_ref + expected_move_1d
+                    lower_1sd = futures_ref - expected_move_1d
+                else:
+                    expected_move_1d = None
+                    upper_1sd = None
+                    lower_1sd = None
+
+                call_wall, put_wall, max_pain, oi_df = compute_structural_walls_and_max_pain(front_opts)
+                gex_records, skipped_gex_strikes = _build_front_gex_records(
+                    front_opts, strikes_front, futures_ref, T_front, r_rf
+                )
+            else:
+                print(
+                    f"[WARN] Front series {front_series} is at expiry (DTE={raw_front_dte}) on {t_0} "
+                    f"with 0 solvable IV strikes ({skipped_gex_strikes} skipped) and no active next series with solvable IV. "
+                    f"Continuing with neutral GEX and OI-only walls."
+                )
+        else:
+            print(f"[ERROR] Failed to solve implied volatility for any strike in {front_series} on {t_0} (skipped {skipped_gex_strikes} strikes).")
+            sys.exit(1)
 
     res_df = pd.DataFrame(gex_records)
     res_df["cum_gex"] = res_df["net_gex_mb"].cumsum()
