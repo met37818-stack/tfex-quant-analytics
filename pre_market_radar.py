@@ -117,6 +117,53 @@ TFEX_FUTURES_FRICTION_PTS = TFEX_FUTURES_ROUND_TURN_FEE_PTS + TFEX_FUTURES_HALF_
 # Minimum IV - RV spread (vol points) required to clear option bid-ask spreads & fees.
 IV_RV_SHORT_PREMIUM_MIN_SPREAD_PTS = 3.0
 
+# Minimum 5-minute intraday bars required for a full trading day RV (shared across HTML & Telegram).
+RV_MIN_FULL_DAY_BARS = 310
+
+
+def _rv_bar_count(entry: Optional[dict]) -> Optional[int]:
+    if not isinstance(entry, dict):
+        return None
+    raw_bc = entry.get("bar_count")
+    if raw_bc is None:
+        raw_bc = entry.get("rv_bars")
+    if raw_bc is None:
+        return None
+    try:
+        return int(raw_bc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_qualified_rv_entry(entry: Optional[dict], min_bars: int = RV_MIN_FULL_DAY_BARS) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    raw_rv = entry.get("rv_annualized")
+    if raw_rv is None:
+        return False
+    try:
+        if not math.isfinite(float(raw_rv)):
+            return False
+    except (TypeError, ValueError):
+        return False
+    bc = _rv_bar_count(entry)
+    return bc is None or bc >= min_bars
+
+
+def _is_partial_rv_entry(entry: Optional[dict], min_bars: int = RV_MIN_FULL_DAY_BARS) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    raw_rv = entry.get("rv_annualized")
+    if raw_rv is None:
+        return False
+    try:
+        if not math.isfinite(float(raw_rv)):
+            return False
+    except (TypeError, ValueError):
+        return False
+    bc = _rv_bar_count(entry)
+    return bc is not None and bc < min_bars
+
 # Hybrid readiness gate for promoting the next quarterly series into dual-series mode
 # across 0. Executive Summary, header chips, Charts 3/4/5, and the Telegram playbook.
 MIN_NEXT_SERIES_DAYS = 20        # trading days of EOD history in the next series
@@ -2430,6 +2477,7 @@ def _render_series_block(
     volume_profile: Optional[dict] = None,
     late_session: Optional[dict] = None,
     oi_note: Optional[str] = None,
+    vol_time_series: Optional[list] = None,
 ) -> List[str]:
     """
     Render one standardized mobile-friendly series block used identically for
@@ -2559,9 +2607,26 @@ def _render_series_block(
     iv_txt = f"{atm_iv * 100:.1f}%" if (atm_iv is not None and atm_iv > 0) else "n/a"
 
     rv_val = intraday_rv.get("rv_annualized") if intraday_rv else None
-    rv_bars = intraday_rv.get("bar_count", 0) if intraday_rv else 0
-    if rv_val is not None and rv_bars >= 10:
-        rv_txt = f"RV {rv_val * 100.0:.1f}%"
+    rv_bars = _rv_bar_count(intraday_rv) or 0
+    _latest_qual_rv = None
+    _latest_qual_rv_date = None
+    if vol_time_series:
+        _qual_pts = [v for v in vol_time_series if _is_qualified_rv_entry(v)]
+        if _qual_pts:
+            _last_q = _qual_pts[-1]
+            _latest_qual_rv = float(_last_q["rv_annualized"])
+            _latest_qual_rv_date = _last_q.get("trade_date") or _last_q.get("date")
+
+    if _is_qualified_rv_entry(intraday_rv) and rv_val is not None:
+        rv_txt = f"RV {float(rv_val) * 100.0:.1f}%"
+    elif _latest_qual_rv is not None:
+        _d_lbl = _short_thai_date(_latest_qual_rv_date) if _latest_qual_rv_date else "ล่าสุด"
+        if rv_val is not None and 0 < rv_bars < RV_MIN_FULL_DAY_BARS:
+            rv_txt = f"RV {_latest_qual_rv * 100.0:.1f}% · ล่าสุด {_d_lbl} · วันนี้แท่งบาง {rv_bars}/{RV_MIN_FULL_DAY_BARS}"
+        else:
+            rv_txt = f"RV {_latest_qual_rv * 100.0:.1f}% · ล่าสุด {_d_lbl}"
+    elif rv_val is not None and 0 < rv_bars < RV_MIN_FULL_DAY_BARS:
+        rv_txt = f"RV n/a · แท่งบาง {rv_bars}/{RV_MIN_FULL_DAY_BARS}"
     else:
         rv_txt = "RV n/a"
 
@@ -2571,9 +2636,9 @@ def _render_series_block(
         poc, vah, val = volume_profile.get("poc"), volume_profile.get("vah"), volume_profile.get("val")
         if poc is None or vah is None or val is None or valid_days < VOLUME_PROFILE_MIN_DAYS:
             if warmup_days > valid_days:
-                vp_txt = f"VP ({valid_days}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง, แท่งบาง {warmup_days} วัน): n/a"
+                vp_txt = f"⚠️ VP ({valid_days}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง, แท่งบาง {warmup_days} วัน): n/a"
             else:
-                vp_txt = f"VP ({valid_days}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง): n/a"
+                vp_txt = f"⚠️ VP ({valid_days}/{VOLUME_PROFILE_MIN_DAYS} วันครบแท่ง): n/a"
         else:
             vp_txt = f"VP ({valid_days}d): POC {poc:.0f} ({val:.0f}–{vah:.0f})"
     else:
@@ -2590,6 +2655,12 @@ def _render_series_block(
     else:
         late_txt = "ท้ายตลาด n/a"
 
+    _stop_fade_reason = (
+        "SL ไม้ ≠ เปลี่ยนโหมดตลาด"
+        if (has_levels and gamma_mode == "positive" and gamma_flip_val is not None and sl_long > float(gamma_flip_val))
+        else "ผิดทาง/เปลี่ยนโหมด"
+    )
+
     return [
         f"📌 <b>{code_esc}</b> {sett_txt} · {date_time_str}",
         f"{range_str} · โหมด: {mode_str}",
@@ -2598,7 +2669,7 @@ def _render_series_block(
         long_leg,
         short_leg,
         f"  ⛔ งดเทรด ถ้า: {no_trade} (กรองก่อนเข้า)",
-        f"  🛑 เลิกสวน ถ้า: {stop_fade} | {mode_change} (ผิดทาง/เปลี่ยนโหมด)",
+        f"  🛑 เลิกสวน ถ้า: {stop_fade} | {mode_change} ({_stop_fade_reason})",
         f"  {sup_res_str} · GFlip {gflip_txt} · Opt {opt_summary} · IV {iv_txt} ({rv_txt})",
         f"  {vp_txt} · {late_txt}",
     ]
@@ -2641,6 +2712,9 @@ def generate_thai_trading_playbook(
     front_expiry: Optional[str] = None,
     level_check_note: Optional[str] = None,
     next_series_readiness: Optional[dict] = None,
+    vol_time_series: Optional[list] = None,
+    oi_is_cross_series: bool = False,
+    flow_rolled_over: bool = False,
 ) -> str:
     """
     Renders the dual-series Thai trading playbook for Telegram using one shared
@@ -2718,13 +2792,20 @@ def generate_thai_trading_playbook(
         volume_profile=volume_profile,
         late_session=late_session,
         oi_note=front_oi_note,
+        vol_time_series=vol_time_series,
     ))
 
     # Next series block (strictly from next_series_info, never copying front_series values)
     oi_sign = "+" if delta_oi > 0 else ("-" if delta_oi < 0 else "")
     oi_chg_str = f"{oi_sign}{oi_share:.2f}%" if oi_share is not None else "n/a"
     oi_total_str = f"{total_oi:,}" if total_oi is not None else "n/a"
-    flow_line = f"  Flow: ต่างชาติ {foreign_net:+,} · กองทุน {inst_net:+,} · รายย่อย {local_net:+,} · OI {oi_total_str} ({oi_chg_str})"
+    oi_scope_tag = " [รวมทุกซีรีส์]" if oi_is_cross_series else ""
+    oi_distort_warn = (
+        " · ⚠️ เปลี่ยนแรง/วันเปลี่ยนซีรีส์"
+        if (flow_rolled_over or (oi_share is not None and abs(oi_share) >= 10.0))
+        else ""
+    )
+    flow_line = f"  Flow: ต่างชาติ {foreign_net:+,} · กองทุน {inst_net:+,} · รายย่อย {local_net:+,} · OI {oi_total_str} ({oi_chg_str}){oi_scope_tag}{oi_distort_warn}"
 
     # Optional 1-line meaning-first level check (strictly real data / sample size; never synthetic fixture stats)
     level_check_line: Optional[str] = None
@@ -3348,42 +3429,9 @@ def build_interactive_dashboard(
     # ====================================================
     # Chart 2: Volatility Regime (ATM IV vs Daily RV)
     # ====================================================
-    _rv_min_bars = 310
-
-    def _rv_bar_count(entry: dict) -> Optional[int]:
-        raw_bc = entry.get("bar_count")
-        if raw_bc is None:
-            raw_bc = entry.get("rv_bars")
-        if raw_bc is None:
-            return None
-        try:
-            return int(raw_bc)
-        except (TypeError, ValueError):
-            return None
-
-    def _is_qualified_rv(entry: dict) -> bool:
-        raw_rv = entry.get("rv_annualized")
-        if raw_rv is None:
-            return False
-        try:
-            if not math.isfinite(float(raw_rv)):
-                return False
-        except (TypeError, ValueError):
-            return False
-        bc = _rv_bar_count(entry)
-        return bc is None or bc >= _rv_min_bars
-
-    def _is_partial_rv(entry: dict) -> bool:
-        raw_rv = entry.get("rv_annualized")
-        if raw_rv is None:
-            return False
-        try:
-            if not math.isfinite(float(raw_rv)):
-                return False
-        except (TypeError, ValueError):
-            return False
-        bc = _rv_bar_count(entry)
-        return bc is not None and bc < _rv_min_bars
+    _rv_min_bars = RV_MIN_FULL_DAY_BARS
+    _is_qualified_rv = _is_qualified_rv_entry
+    _is_partial_rv = _is_partial_rv_entry
 
     fig2 = make_subplots(
         rows=2, cols=1,
@@ -6300,6 +6348,9 @@ def run_premarket_radar(
             front_dte=(expiry_front - t_0_dt).days,
             front_expiry=_short_thai_date(expiry_front),
             next_series_readiness=_next_readiness,
+            vol_time_series=vol_time_series,
+            oi_is_cross_series=True,
+            flow_rolled_over=(bool(quarterly_series) and front_series != quarterly_series[0]),
         )
 
         # 10. Dispatch to Telegram (before DB log commit so failed alerts are retried)

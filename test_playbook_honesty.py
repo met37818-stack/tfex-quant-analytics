@@ -408,6 +408,96 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
         self.assertIn("RR ต่ำกว่าเกณฑ์ · หักค่าคอมไม่คุ้ม", msg_small)
         self.assertIn("?v=2026-11-20", msg_small)
 
+    def test_telegram_html_rv_oi_sl_rr_consistency(self):
+        import os
+        import pandas as pd
+
+        vol_ts = [
+            {"trade_date": "2026-12-28", "atm_iv": 0.118, "rv_annualized": 0.099, "bar_count": 355},
+            {"trade_date": "2026-12-29", "atm_iv": 0.117, "rv_annualized": 0.028, "bar_count": 120},
+        ]
+        # RR math check (worst-case Long entry = 1001.0, SL = 990.0, TP = 1020 / 1025, friction = 0.5)
+        self.assertEqual(pmr._net_rr(1020.0, 1001.0, 990.0, side="long"), "1:1.6")
+        self.assertEqual(pmr._net_rr(1025.0, 1001.0, 990.0, side="long"), "1:2.0")
+
+        msg = _playbook(
+            trade_date="2026-12-29",
+            front_series="S50H27",
+            futures_ref=1008.4,
+            atm_iv=0.117,
+            expected_move_1d=7.4,
+            upper_1sd=1015.8,
+            lower_1sd=1001.0,
+            gamma_flip_val=978.0,
+            is_positive_gamma=True,
+            max_pain=1025.0,
+            tactical_levels={
+                "res_1": 1020, "res_1_oi": 1000, "res_2": 1030, "res_2_oi": 1000,
+                "sup_1": 1000, "sup_1_oi": 1000, "sup_2": 990, "sup_2_oi": 1000,
+            },
+            intraday_rv={"rv_annualized": 0.028, "bar_count": 120},
+            vol_time_series=vol_ts,
+            volume_profile={"poc": None, "vah": None, "val": None, "valid_days": 0, "warmup_days": 20},
+            total_oi=697285,
+            total_oi_prev=879300,
+            delta_oi=697285 - 879300,
+            oi_is_cross_series=True,
+            flow_rolled_over=True,
+        )
+        # Telegram must NEVER emit the unqualified partial-day RV 2.8%
+        self.assertNotIn("RV 2.8%", msg)
+        self.assertIn("RV 9.9%", msg)
+        self.assertIn("วันนี้แท่งบาง 120/310", msg)
+        # OI delta labeled as market-wide + flagged for large expiry/rollover swing
+        self.assertIn("OI 697,285 (-20.70%) [รวมทุกซีรีส์]", msg)
+        self.assertIn("เปลี่ยนแรง/วันเปลี่ยนซีรีส์", msg)
+        # Incomplete VP flagged explicitly
+        self.assertIn("⚠️ VP (0/5 วันครบแท่ง, แท่งบาง 20 วัน): n/a", msg)
+        # SL <990 vs regime flip <978.0 clearly distinguished + exact RR ratios
+        self.assertIn("SL &lt;990", msg)
+        self.assertIn("ปิด &lt;978.0 (SL ไม้ ≠ เปลี่ยนโหมดตลาด)", msg)
+        self.assertIn("RR 1:1.6 / 1:2.0", msg)
+
+        # No qualified RV at all -> never print 2.8%, flag partial bar count explicitly
+        msg_no_qual = _playbook(
+            intraday_rv={"rv_annualized": 0.028, "bar_count": 120},
+            vol_time_series=[{"trade_date": "2026-12-29", "atm_iv": 0.117, "rv_annualized": 0.028, "bar_count": 120}],
+        )
+        self.assertNotIn("RV 2.8%", msg_no_qual)
+        self.assertIn("RV n/a · แท่งบาง 120/310", msg_no_qual)
+
+        # HTML Executive Summary agrees on qualified RV 9.9%
+        res_df = pd.DataFrame([
+            {"strike": 990.0, "call_oi": 100, "put_oi": 500, "iv": 0.12, "gamma": 0.002,
+             "call_gex_mb": 0.2, "put_gex_mb": -0.5, "net_gex_mb": -0.3, "cum_gex": -0.3},
+            {"strike": 1020.0, "call_oi": 600, "put_oi": 100, "iv": 0.11, "gamma": 0.002,
+             "call_gex_mb": 0.8, "put_gex_mb": -0.2, "net_gex_mb": 0.6, "cum_gex": 0.3},
+        ])
+        html_path = pmr.build_interactive_dashboard(
+            trade_date="2026-12-29",
+            futures_ref=1008.4,
+            front_series="S50H27",
+            next_series="S50H27",
+            res_df=res_df,
+            gamma_flip_cum=978.0,
+            call_wall=1020.0,
+            put_wall=990.0,
+            max_pain=1025.0,
+            iv_df_front=pd.DataFrame([{"strike": 1000.0, "option_type": "C", "iv": 0.117, "oi": 200}]),
+            iv_df_next=pd.DataFrame(),
+            foreign_regime="Short Covering",
+            vol_time_series=vol_ts,
+            write_public_index=False,
+        )
+        try:
+            with open(html_path, "r", encoding="utf-8") as f:
+                html_out = f.read()
+            self.assertIn("IV <code>11.7%</code>", html_out)
+            self.assertIn("vs แกว่งจริง 9.9% (1/2d)", html_out)
+        finally:
+            if os.path.exists(html_path):
+                os.remove(html_path)
+
 
 if __name__ == "__main__":
     unittest.main()
