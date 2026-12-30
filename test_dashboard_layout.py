@@ -496,6 +496,7 @@ class TestDashboardLayout(unittest.TestCase):
             {"strike": 1000.0, "option_type": "C", "iv": 0.12, "oi": 900},
             {"strike": 1050.0, "option_type": "C", "iv": 0.30, "oi": 200},
             {"strike": 1100.0, "option_type": "C", "iv": 0.68, "oi": 2},    # illiquid wing >60% with OI < 10
+            {"strike": 1110.0, "option_type": "P", "iv": 0.1844, "oi": 0},  # zero-OI deep-ITM theoretical settlement
             {"strike": 1150.0, "option_type": "C", "iv": 1.25, "oi": 50},   # hard cap >100%
         ])
         iv_next_term = pd.DataFrame([
@@ -521,9 +522,9 @@ class TestDashboardLayout(unittest.TestCase):
         with open(html_path, "r", encoding="utf-8") as f:
             html = f.read()
 
-        # Both outliers excluded and reported explicitly
-        self.assertIn("ตัดค่าผิดปกติ (Outlier) <code>2</code> จุด", html)
-        self.assertIn("wing &gt;<code>60%</code> ที่ OI&lt;10", html)
+        # All three outliers excluded and reported explicitly (1 spike >100%, 1 low-OI wing >60%, 1 OI=0 deep-ITM)
+        self.assertIn("ตัดค่าผิดปกติ (Outlier) <code>3</code> จุด", html)
+        self.assertIn("OI=0 หรือ wing &gt;<code>60%</code> ที่ OI&lt;10", html)
         # Mismatched ATM strikes explicitly labeled + matched-strike @1000 comparison shown
         self.assertIn("ATM คนละ Strike", html)
         self.assertIn("@1000 <code>12.00%</code> vs @990 <code>13.50%</code>", html)
@@ -684,6 +685,80 @@ class TestDashboardLayout(unittest.TestCase):
         finally:
             if os.path.exists(report_file):
                 os.remove(report_file)
+
+    def test_exec_summary_above_chart1_and_s50m27_auto_transition(self):
+        # 1) S50M27 has no options IV yet -> stays cleanly single-series S50H27
+        html_single = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=1008.4,
+            front_series="S50H27",
+            next_series="S50M27",
+            res_df=self.res_df,
+            gamma_flip_cum=978.0,
+            call_wall=1000.0,   # differs from peak positive GEX strike (920)
+            put_wall=920.0,
+            max_pain=1000.0,
+            iv_df_front=self.iv_front,
+            iv_df_next=pd.DataFrame(),
+            foreign_regime="Short Covering",
+            upper_1sd=1015.8,
+            lower_1sd=1001.0,
+            foreign_footprint=self.foreign_footprint,
+            vol_time_series=self.vol_time_series,
+            front_dte=91,
+            front_expiry="30 มี.ค.",
+            write_public_index=False,
+        )
+        with open(html_single, "r", encoding="utf-8") as f:
+            h1 = f.read()
+
+        # 0. Executive Summary sits BEFORE Chart 1
+        self.assertIn("0. Executive Summary", h1)
+        self.assertLess(h1.index('id="exec-summary-card"'), h1.index('id="chart-card-1"'))
+        self.assertIn("Short Covering", h1.split('id="chart-card-1"', 1)[0])
+        # Chart 3 explains OI-based Call/Put Wall vs peak Net GEX strike difference
+        self.assertIn("Call/Put Wall อิง OI สูงสุด", h1)
+        # No S50M27 IV curve -> Chart 4 stays single-series S50H27
+        self.assertIn("4. Implied Volatility Smile &amp; Skew Curve — S50H27", h1)
+        self.assertNotIn("Front (S50H27) vs Next (S50M27)", h1)
+
+        # 2) Once S50M27 has solvable IVs & metrics -> auto switches to dual-series S50H27 vs S50M27
+        m27_res = pd.DataFrame([
+            {"strike": 980.0, "call_oi": 100, "put_oi": 200, "iv": 0.13, "gamma": 0.002,
+             "call_gex_mb": 0.2, "put_gex_mb": -0.4, "net_gex_mb": -0.2, "cum_gex": -0.2},
+            {"strike": 1000.0, "call_oi": 400, "put_oi": 150, "iv": 0.12, "gamma": 0.003,
+             "call_gex_mb": 0.9, "put_gex_mb": -0.3, "net_gex_mb": 0.6, "cum_gex": 0.4},
+        ])
+        m27_iv = pd.DataFrame([
+            {"strike": 1000.0, "option_type": "C", "iv": 0.125, "oi": 250},
+        ])
+        html_dual = pmr.build_interactive_dashboard(
+            trade_date=self.trade_date,
+            futures_ref=1008.4,
+            front_series="S50H27",
+            next_series="S50M27",
+            res_df=self.res_df,
+            gamma_flip_cum=978.0,
+            call_wall=1000.0,
+            put_wall=920.0,
+            max_pain=1000.0,
+            iv_df_front=self.iv_front,
+            iv_df_next=m27_iv,
+            foreign_regime="Short Covering",
+            next_ref=1002.0,
+            next_series_info={"series": "S50M27", "settlement": 1002.0, "spread": -6.4, "oi_pct": 18.0, "dte": 181, "expiry": "29 มิ.ย."},
+            next_series_metrics={"res_df": m27_res, "gamma_flip_val": 988.0, "call_wall": 1000.0, "put_wall": 980.0, "max_pain": 1000.0},
+            front_dte=91,
+            front_expiry="30 มี.ค.",
+            write_public_index=False,
+        )
+        with open(html_dual, "r", encoding="utf-8") as f:
+            h2 = f.read()
+
+        self.assertIn("Front (S50H27) vs Next (S50M27)", h2)
+        self.assertIn('data-series-grid="3"', h2)
+        self.assertIn('data-series-grid="5"', h2)
+        self.assertIn("S50M27 · DTE ~181d · Exp 29 มิ.ย.", h2)
 
 
 if __name__ == "__main__":

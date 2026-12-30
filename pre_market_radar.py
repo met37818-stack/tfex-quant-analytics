@@ -3508,18 +3508,25 @@ def build_interactive_dashboard(
             neg_row = gex_df.loc[gex_df["net_gex_mb"].idxmin()]
             pos_val = float(pos_row["net_gex_mb"])
             neg_val = float(neg_row["net_gex_mb"])
+            pos_k = float(pos_row["strike"])
+            neg_k = float(neg_row["strike"])
             peak_parts: List[str] = []
             if pos_val > 0:
-                peak_parts.append(f"บวกสูงสุดที่ Strike <code>{float(pos_row['strike']):.0f}</code>: <code>{_fmt_gex(pos_val, gex_scale, gex_unit)}</code>")
+                peak_parts.append(f"บวกสูงสุดที่ Strike <code>{pos_k:.0f}</code>: <code>{_fmt_gex(pos_val, gex_scale, gex_unit)}</code>")
             else:
-                peak_parts.append(f"สูงสุดที่ Strike <code>{float(pos_row['strike']):.0f}</code>: <code>{_fmt_gex(pos_val, gex_scale, gex_unit)}</code>")
+                peak_parts.append(f"สูงสุดที่ Strike <code>{pos_k:.0f}</code>: <code>{_fmt_gex(pos_val, gex_scale, gex_unit)}</code>")
             if neg_val < 0:
-                peak_parts.append(f"ลบสูงสุดที่ Strike <code>{float(neg_row['strike']):.0f}</code>: <code>{_fmt_gex(neg_val, gex_scale, gex_unit)}</code>")
+                peak_parts.append(f"ลบสูงสุดที่ Strike <code>{neg_k:.0f}</code>: <code>{_fmt_gex(neg_val, gex_scale, gex_unit)}</code>")
             else:
-                peak_parts.append(f"ต่ำสุดที่ Strike <code>{float(neg_row['strike']):.0f}</code>: <code>{_fmt_gex(neg_val, gex_scale, gex_unit)}</code>")
+                peak_parts.append(f"ต่ำสุดที่ Strike <code>{neg_k:.0f}</code>: <code>{_fmt_gex(neg_val, gex_scale, gex_unit)}</code>")
+            wall_diff_note = ""
+            if (c_wall is not None and pos_val > 0 and abs(pos_k - float(c_wall)) >= 0.5) or (
+                p_wall is not None and neg_val < 0 and abs(neg_k - float(p_wall)) >= 0.5
+            ):
+                wall_diff_note = " — หมายเหตุ: Call/Put Wall อิง OI สูงสุด จึงอาจอยู่คนละ Strike กับจุดที่ Net GEX สูงสุดเมื่อมี Call/Put OI หักล้างกัน"
             bullets.append(
                 f"<strong>Net GEX รวม:</strong> <code>{_fmt_gex(total_gex_mb, gex_scale, gex_unit)}</code> "
-                f"({' | '.join(peak_parts)})"
+                f"({' | '.join(peak_parts)}){wall_diff_note}"
             )
         return fig, bullets, strikes_list
 
@@ -3570,8 +3577,9 @@ def build_interactive_dashboard(
         illiquid_mask = pd.Series(False, index=df.index)
         if "oi" in df.columns:
             oi_vals = pd.to_numeric(df["oi"], errors="coerce").fillna(0.0)
-            # Flag extreme wing strikes (>60% IV) with low OI (<10) even if median IV lifted dynamic cap
-            illiquid_mask = (vals > _iv_extreme_wing_cap) & (oi_vals < _iv_min_wing_oi)
+            # Exclude zero-OI strikes (phantom deep-ITM settlement IV spikes) AND
+            # extreme wing strikes (>60% IV) with low OI (<10).
+            illiquid_mask = (oi_vals <= 0.0) | ((vals > _iv_extreme_wing_cap) & (oi_vals < _iv_min_wing_oi))
         keep_mask = cap_mask & (~illiquid_mask)
         illiquid_dropped = int((illiquid_mask & cap_mask).sum())
         spike_dropped = int((~cap_mask).sum())
@@ -3724,7 +3732,7 @@ def build_interactive_dashboard(
                 _drop_reasons.append(f"spike &gt;<code>{iv_cap_pct:.0f}%</code> จำนวน <code>{iv_clipped_count}</code> จุด")
             if iv_illiquid_count > 0:
                 _drop_reasons.append(
-                    f"wing &gt;<code>{_iv_extreme_wing_cap*100:.0f}%</code> ที่ OI&lt;{int(_iv_min_wing_oi)} จำนวน <code>{iv_illiquid_count}</code> จุด"
+                    f"OI=0 หรือ wing &gt;<code>{_iv_extreme_wing_cap*100:.0f}%</code> ที่ OI&lt;{int(_iv_min_wing_oi)} จำนวน <code>{iv_illiquid_count}</code> จุด"
                 )
             c4_bullets.append(
                 f"<strong>หมายเหตุคุณภาพ IV:</strong> ตัดค่าผิดปกติ (Outlier) <code>{_total_iv_dropped}</code> จุด "
@@ -3944,12 +3952,13 @@ def build_interactive_dashboard(
             {_render_takeaways_box(num, bullets, accent_color=accent)}
         </section>"""
 
+    has_next_iv_curve = (next_series != front_series and not c_next.empty)
     c4_title = (
         f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})"
-        if next_series != front_series
+        if has_next_iv_curve
         else f"4. Implied Volatility Smile &amp; Skew Curve — {_esc_html(front_series)}"
     )
-    c4_dte_row = _dte_row_both if next_series != front_series else _dte_row_front
+    c4_dte_row = _dte_row_both if has_next_iv_curve else _dte_row_front
 
     cards_html = "\n".join([
         _std_card(1, f"1. Foreign Futures Flow &amp; Running Cost Basis vs S50 Price ({_esc_html(front_series)})", chart1_html, c1_bullets, "#00E5FF", _dte_row_front),
@@ -4054,6 +4063,95 @@ def build_interactive_dashboard(
         badges_html_parts.append('<span class="badge badge-ok">✅ ข้อมูลครบ</span>')
 
     badges_html = f'<div class="status-badges">{"".join(badges_html_parts)}</div>'
+
+    # 0. Executive Summary (synthesized from Charts 1–5 for 10–15 second scan)
+    _es_items: List[Tuple[str, str]] = []
+    _es_range_txt = (
+        f"กรอบ 1-SD <code>{lower_1sd:.1f}–{upper_1sd:.1f}</code> (±<code>{(upper_1sd - lower_1sd) / 2.0:.1f}</code> จุด)"
+        if (lower_1sd is not None and upper_1sd is not None and math.isfinite(float(lower_1sd)) and math.isfinite(float(upper_1sd)))
+        else "กรอบ 1-SD <code>n/a</code>"
+    )
+    _es_dte_txt = f" · DTE ~<code>{int(round(front_dte))}d</code>" if front_dte is not None else ""
+    _es_items.append((
+        "สัญญาหลัก &amp; กรอบ",
+        f"<strong>{_esc_html(front_series)}</strong> <code>{futures_ref:.1f}</code>{_es_dte_txt} · {_es_range_txt}",
+    ))
+
+    _es_cost_short = (
+        f"ใกล้ต้นทุน ({cost_diff:+.1f} จุด · Neutral)"
+        if abs(cost_diff) < cost_basis_deadband
+        else (f"เหนือต้นทุน ({cost_diff:+.1f} จุด)" if cost_diff > 0 else f"ต่ำกว่าต้นทุน ({cost_diff:+.1f} จุด)")
+    )
+    _es_items.append((
+        "กระแสเงินต่างชาติ",
+        f"<strong>{_esc_html(foreign_regime)}</strong> · ล่าสุด <code>{latest_net:+,}</code> สัญญา · {_es_cost_short}",
+    ))
+
+    if gamma_flip_cum is not None and math.isfinite(float(gamma_flip_cum)):
+        _es_g_gap = futures_ref - float(gamma_flip_cum)
+        _es_g_lbl = "Positive Gamma (แกว่งในกรอบ)" if _es_g_gap >= 0 else "Negative Gamma (ตามเทรนด์/ผันผวนสูง)"
+        _es_g_txt = f"<strong>{_es_g_lbl}</strong> · Flip <code>{float(gamma_flip_cum):.1f}</code>"
+    else:
+        _es_g_txt = "<strong>Gamma Flip n/a</strong>"
+    _es_opt_txt = _format_opt_wall_summary(call_wall, put_wall, max_pain)
+    _es_items.append((
+        "โครงสร้าง Gamma &amp; OI",
+        f"{_es_g_txt} · Wall (OI) <code>{_esc_html(_es_opt_txt)}</code>",
+    ))
+
+    _es_vol_parts: List[str] = []
+    if vol_time_series:
+        _es_iv_pts = [float(v["atm_iv"]) * 100.0 for v in vol_time_series if v.get("atm_iv") is not None and math.isfinite(float(v["atm_iv"]))]
+        _es_rv_pts = [float(v["rv_annualized"]) * 100.0 for v in vol_time_series if _is_qualified_rv(v)]
+        if _es_iv_pts:
+            _es_vol_parts.append(f"ATM IV <code>{_es_iv_pts[-1]:.2f}%</code>")
+        if _es_rv_pts:
+            _es_vol_parts.append(f"RV <code>{_es_rv_pts[-1]:.2f}%</code> ({len(_es_rv_pts)}/{len(vol_time_series)}d)")
+        else:
+            _es_vol_parts.append(f"RV n/a (0/{len(vol_time_series)}d)")
+    if not c_front.empty and not p_front.empty:
+        _es_otm_p = p_front[p_front["strike"] < futures_ref]
+        _es_otm_c = c_front[c_front["strike"] > futures_ref]
+        _es_avg_p = float(_es_otm_p["iv"].mean() * 100.0) if not _es_otm_p.empty else float(p_front["iv"].mean() * 100.0)
+        _es_avg_c = float(_es_otm_c["iv"].mean() * 100.0) if not _es_otm_c.empty else float(c_front["iv"].mean() * 100.0)
+        _es_sk = _es_avg_p - _es_avg_c
+        if _es_sk > 1.0:
+            _es_vol_parts.append(f"Skew: Put แพงกว่า <code>+{abs(_es_sk):.2f}%</code>")
+        elif _es_sk < -1.0:
+            _es_vol_parts.append(f"Skew: Call แพงกว่า <code>+{abs(_es_sk):.2f}%</code>")
+        else:
+            _es_vol_parts.append(f"Skew สมดุล (<code>{_es_sk:+.2f}%</code>)")
+    _es_items.append((
+        "ความผันผวน &amp; Skew",
+        " · ".join(_es_vol_parts) if _es_vol_parts else "ไม่มีข้อมูล IV/RV ย้อนหลัง",
+    ))
+
+    _es_warns: List[str] = []
+    if is_stale_eod:
+        _es_warns.append(f"EOD เก่า ({_esc_html(trade_date)})")
+    if ro_warn:
+        _es_warns.append("ช่วง Rollover")
+    if missing_dq:
+        _es_warns.append("ขาด: " + _esc_html(" · ".join(missing_dq)))
+    if total_iv_dropped > 0:
+        _es_warns.append(f"ตัด IV สภาพคล่องต่ำ {total_iv_dropped} จุด")
+    if _es_warns:
+        _es_items.append((
+            "ข้อควรระวังข้อมูล",
+            " | ".join(_es_warns),
+        ))
+
+    _es_grid_html = "".join(
+        f'<div class="exec-item"><div class="exec-label">{lbl}</div><div class="exec-val">{val}</div></div>'
+        for lbl, val in _es_items
+    )
+    exec_summary_html = f"""
+        <section class="exec-summary-card" id="exec-summary-card">
+            <h2 class="exec-title">0. Executive Summary</h2>
+            <div class="exec-summary-grid">
+                {_es_grid_html}
+            </div>
+        </section>"""
 
     if has_next_panel:
         n_px = float(next_ref) if next_ref is not None else float(
@@ -4275,6 +4373,52 @@ def build_interactive_dashboard(
                 grid-template-columns: minmax(0, 1fr);
             }}
         }}
+        .exec-summary-card {{
+            background: linear-gradient(135deg, #162336 0%, #1A2B42 100%);
+            border: 1px solid #2D4A6A;
+            border-left: 4px solid #00E5FF;
+            border-radius: 12px;
+            padding: 16px 20px;
+            margin-bottom: 24px;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+        }}
+        .exec-title {{
+            margin: 0 0 12px;
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: #00E5FF;
+        }}
+        .exec-summary-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+            gap: 10px 14px;
+        }}
+        .exec-item {{
+            background-color: #101A28;
+            border: 1px solid #24364E;
+            border-radius: 8px;
+            padding: 10px 12px;
+        }}
+        .exec-label {{
+            font-size: 0.74rem;
+            font-weight: 700;
+            color: #94A3B8;
+            margin-bottom: 3px;
+            text-transform: uppercase;
+            letter-spacing: 0.3px;
+        }}
+        .exec-val {{
+            font-size: 0.88rem;
+            color: #E2E8F0;
+            line-height: 1.45;
+        }}
+        .exec-val code {{
+            background-color: #1B283C;
+            color: #7DD3FC;
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-size: 0.82rem;
+        }}
         .chart-card {{
             background-color: #162030;
             border: 1px solid #26354A;
@@ -4348,6 +4492,7 @@ def build_interactive_dashboard(
             {badges_html}
             {toggle_html}
         </header>
+        {exec_summary_html}
         {cards_html}
     </main>
     {toggle_script}
