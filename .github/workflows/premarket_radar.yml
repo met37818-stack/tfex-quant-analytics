@@ -55,6 +55,25 @@ jobs:
         id: check_public
         run: |
           if [ -d "public" ] && [ -f "public/index.html" ]; then
+            touch public/.nojekyll
+            python - <<'PY'
+          import os, re, sys
+          path = "public/index.html"
+          with open(path, "r", encoding="utf-8") as f:
+              html = f.read()
+          cards = re.findall(r'id="chart-card-(\d+)"', html)
+          title_m = re.search(r"<title>(.*?)</title>", html, re.DOTALL)
+          meta_m = re.search(r'<div class="dashboard-meta">(.*?)</div>', html, re.DOTALL)
+          print(f"[PAGES-CHECK] {path} size={os.path.getsize(path):,} bytes cards={cards}")
+          if title_m:
+              print(f"[PAGES-CHECK] title={title_m.group(1).strip()}")
+          if meta_m:
+              meta_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", meta_m.group(1))).strip()
+              print(f"[PAGES-CHECK] meta={meta_txt}")
+          if cards != ["1", "2", "3", "4", "5"]:
+              print(f"[PAGES-CHECK] ERROR: expected 5 chart cards, got {cards}", file=sys.stderr)
+              sys.exit(1)
+          PY
             echo "has_pages=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_pages=false" >> "$GITHUB_OUTPUT"

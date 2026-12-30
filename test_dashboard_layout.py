@@ -649,6 +649,42 @@ class TestDashboardLayout(unittest.TestCase):
         self.assertIn("สัดส่วน OI: <code>73.2%</code>", html)
         self.assertIn("สัดส่วน OI: <code>26.8%</code>", html)
 
+    def test_chart4_single_series_title_and_metadata_match_t0(self):
+        td = "2026-12-29"
+        report_file = f"premarket_report_{td}.html"
+        try:
+            html_path = pmr.build_interactive_dashboard(
+                trade_date=td,
+                futures_ref=1008.4,
+                front_series="S50H27",
+                next_series="S50H27",
+                res_df=self.res_df,
+                gamma_flip_cum=996.1,
+                call_wall=1050.0,
+                put_wall=950.0,
+                max_pain=1000.0,
+                iv_df_front=self.iv_front,
+                iv_df_next=pd.DataFrame(),
+                foreign_regime="Short Covering",
+                front_dte=91,
+                front_expiry="30 มี.ค.",
+                generated_at_bkk="07:33",
+                write_public_index=False,
+            )
+            with open(html_path, "r", encoding="utf-8") as f:
+                html = f.read()
+
+            self.assertIn(f"<title>SET50 Pre-Market Quant Radar | {td}</title>", html)
+            self.assertIn(f"As of EOD <strong>{td}</strong>", html)
+            self.assertIn("Generated 07:33 ICT", html)
+            self.assertIn("Ref Futures (<strong>S50H27</strong>): <strong>1008.4</strong>", html)
+            self.assertIn("4. Implied Volatility Smile &amp; Skew Curve — S50H27", html)
+            self.assertNotIn("Front (S50H27) vs Next (S50H27)", html)
+            self.assertEqual(re.findall(r'id="chart-card-(\d+)"', html), ["1", "2", "3", "4", "5"])
+        finally:
+            if os.path.exists(report_file):
+                os.remove(report_file)
+
 
 if __name__ == "__main__":
     unittest.main()

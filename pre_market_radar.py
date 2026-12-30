@@ -2692,6 +2692,10 @@ def generate_thai_trading_playbook(
 
     _raw_dash_url = os.environ.get("DASHBOARD_URL", "").strip()
     _dash_url = _raw_dash_url if _raw_dash_url.startswith("https://") else "https://met37818-stack.github.io/tfex-quant-analytics/"
+    _sep = "&" if "?" in _dash_url else "?"
+    _cache_tag = str(trade_date or "").strip()[:10]
+    if _cache_tag:
+        _dash_url = f"{_dash_url}{_sep}v={_cache_tag}"
     lines.extend([
         SERIES_DIVIDER,
         f'<a href="{html.escape(_dash_url, quote=True)}">ดูกราฟ Dashboard</a>',
@@ -3940,11 +3944,18 @@ def build_interactive_dashboard(
             {_render_takeaways_box(num, bullets, accent_color=accent)}
         </section>"""
 
+    c4_title = (
+        f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})"
+        if next_series != front_series
+        else f"4. Implied Volatility Smile &amp; Skew Curve — {_esc_html(front_series)}"
+    )
+    c4_dte_row = _dte_row_both if next_series != front_series else _dte_row_front
+
     cards_html = "\n".join([
         _std_card(1, f"1. Foreign Futures Flow &amp; Running Cost Basis vs S50 Price ({_esc_html(front_series)})", chart1_html, c1_bullets, "#00E5FF", _dte_row_front),
         _std_card(2, "2. Volatility Regime (ATM IV vs Valid Daily Realized Volatility)", chart2_html, c2_bullets, "#BA68C8", _dte_row_front),
         card3_html,
-        _std_card(4, f"4. Implied Volatility Smile &amp; Skew Curve — Front ({_esc_html(front_series)}) vs Next ({_esc_html(next_series)})", chart4_html, c4_bullets, "#FF4081", _dte_row_both),
+        _std_card(4, c4_title, chart4_html, c4_bullets, "#FF4081", c4_dte_row),
         card5_html,
     ])
 

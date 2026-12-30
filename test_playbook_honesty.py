@@ -406,6 +406,7 @@ class TestRadarFormatAndBugFixes(unittest.TestCase):
         )
         self.assertIn("รอเก็บเพิ่ม (n=8/20d)", msg_small)
         self.assertIn("RR ต่ำกว่าเกณฑ์ · หักค่าคอมไม่คุ้ม", msg_small)
+        self.assertIn("?v=2026-11-20", msg_small)
 
 
 if __name__ == "__main__":
