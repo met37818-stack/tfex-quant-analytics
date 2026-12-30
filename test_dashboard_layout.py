@@ -869,6 +869,105 @@ class TestDashboardLayout(unittest.TestCase):
             if os.path.exists(tmp_json_path):
                 os.remove(tmp_json_path)
 
+    def test_series_validation_archive_collapsed_ordering_and_badges(self):
+        import json
+        import shutil
+        import tempfile
+
+        tmp_dir = tempfile.mkdtemp(prefix="tfex_val_arch_")
+        try:
+            z26 = {
+                "series": "S50Z26",
+                "generated_at_bkk": "2026-12-29 18:00:00",
+                "source": "turso",
+                "results": {
+                    "n_sessions": 60,
+                    "date_range": ["2026-10-01", "2026-12-29"],
+                    "rollover_split": {"rollover": 3, "non_rollover": 57},
+                    "correlations": {"gamma_flip vs max_pain": {"n": 60, "pearson_r": 0.742}},
+                    "effectiveness": {"gamma_flip": {"touched": 20, "reversal_rate_pct": 65.0, "breakout_rate_pct": 15.0}},
+                },
+            }
+            h27 = {
+                "series": "S50H27",
+                "generated_at_bkk": "2027-03-30 18:00:00",
+                "source": "turso",
+                "results": {
+                    "n_sessions": 28,
+                    "date_range": ["2027-01-05", "2027-03-30"],
+                    "rollover_split": {"rollover": 2, "non_rollover": 26},
+                    "correlations": {"gamma_flip vs max_pain": {"n": 28, "pearson_r": 0.512}},
+                    "effectiveness": {"gamma_flip": {"touched": 11, "reversal_rate_pct": 54.5, "breakout_rate_pct": 18.2}},
+                },
+            }
+            fix_rep = {
+                "series": "S50U26",
+                "generated_at_bkk": "2026-09-29 18:00:00",
+                "source": "fixture",
+                "warnings": ["Running on synthetic deterministic fixture (--fixture)"],
+                "results": {
+                    "n_sessions": 45,
+                    "date_range": ["2026-07-01", "2026-09-29"],
+                    "rollover_split": {"rollover": 2, "non_rollover": 43},
+                    "correlations": {"gamma_flip vs max_pain": {"n": 45, "pearson_r": 0.881}},
+                    "effectiveness": {"gamma_flip": {"touched": 14, "reversal_rate_pct": 71.4, "breakout_rate_pct": 7.1}},
+                },
+            }
+            # Write in deliberately scrambled order
+            for fname, payload in [
+                ("S50Z26_validation.json", z26),
+                ("S50U26_validation.json", fix_rep),
+                ("S50H27_validation.json", h27),
+            ]:
+                with open(os.path.join(tmp_dir, fname), "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+
+            loaded = pmr._load_validation_reports_dir(tmp_dir)
+            self.assertEqual([r["series"] for r in loaded], ["S50H27", "S50Z26", "S50U26"])
+
+            with patch.object(pmr, "execute_turso_sql", side_effect=AssertionError("Must not query Turso")):
+                html_path = pmr.build_interactive_dashboard(
+                    trade_date=self.trade_date,
+                    futures_ref=1008.4,
+                    front_series="S50H27",
+                    next_series="S50H27",
+                    res_df=self.res_df,
+                    gamma_flip_cum=978.0,
+                    call_wall=1000.0,
+                    put_wall=920.0,
+                    max_pain=1000.0,
+                    iv_df_front=self.iv_front,
+                    iv_df_next=pd.DataFrame(),
+                    foreign_regime="Short Covering",
+                    validation_reports=loaded,
+                    write_public_index=False,
+                )
+            with open(html_path, "r", encoding="utf-8") as f:
+                html = f.read()
+
+            # Strictly placed AFTER Chart 5 and collapsed by default (no open attribute)
+            c5_idx = html.index('id="chart-card-5"')
+            arch_idx = html.index('id="validation-archive-card"')
+            self.assertGreater(arch_idx, c5_idx)
+            self.assertIn('<details class="archive-details" id="validation-archive">', html)
+            self.assertIn("6. Series Validation Archive", html)
+            self.assertIn("3 series · Latest: S50H27", html)
+
+            # Table row ordering: S50H27 before S50Z26 before S50U26
+            arch_sec = html[arch_idx:]
+            self.assertLess(arch_sec.index("<td><strong>S50H27</strong></td>"), arch_sec.index("<td><strong>S50Z26</strong></td>"))
+            self.assertLess(arch_sec.index("<td><strong>S50Z26</strong></td>"), arch_sec.index("<td><strong>S50U26</strong></td>"))
+
+            # Confidence badges & fixture warning
+            self.assertIn("Low-n / Caution", arch_sec)
+            self.assertIn("Live · n≥40", arch_sec)
+            self.assertIn("Fixture / Synthetic", arch_sec)
+            self.assertIn("พบข้อมูล Fixture/Synthetic", arch_sec)
+            # Executive Summary note picks latest live report (S50H27), never fixture
+            self.assertIn("End-of-Series Validation (S50H27, n=28", html)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2932,6 +2932,48 @@ def _load_validation_report_json(path: Optional[str]) -> Optional[dict]:
         return None
 
 
+def _is_fixture_report(rep: dict) -> bool:
+    """Return True if a validation report came from synthetic/fixture data."""
+    if not isinstance(rep, dict):
+        return False
+    if str(rep.get("source", "")).strip().lower() == "fixture":
+        return True
+    warnings = rep.get("warnings") or []
+    return any(("fixture" in str(w).lower()) or ("synthetic" in str(w).lower()) for w in warnings)
+
+
+def _validation_report_sort_key(rep: dict) -> Tuple[str, str, str]:
+    res = rep.get("results") or {}
+    dr = res.get("date_range") or []
+    end_dt = str(dr[1])[:10] if len(dr) >= 2 else (str(dr[0])[:10] if dr else "")
+    gen_ts = str(rep.get("generated_at_bkk") or "")
+    ser = str(rep.get("series") or "")
+    return (end_dt, gen_ts, ser)
+
+
+def _load_validation_reports_dir(reports_dir: Optional[str]) -> List[dict]:
+    """
+    Load all *_validation.json artifacts from a local directory (zero DB queries).
+    Sorts newest/latest series first and never overwrites one series with another.
+    """
+    if not reports_dir or not os.path.isdir(reports_dir):
+        return []
+    loaded: List[dict] = []
+    for name in sorted(os.listdir(reports_dir)):
+        if not name.endswith("_validation.json"):
+            continue
+        full_path = os.path.join(reports_dir, name)
+        if not os.path.isfile(full_path):
+            continue
+        rep = _load_validation_report_json(full_path)
+        if rep is not None:
+            rep = dict(rep)
+            rep.setdefault("_source_file", name)
+            loaded.append(rep)
+    loaded.sort(key=_validation_report_sort_key, reverse=True)
+    return loaded
+
+
 def build_interactive_dashboard(
     trade_date: str,
     futures_ref: float,
@@ -2960,6 +3002,7 @@ def build_interactive_dashboard(
     generated_at_bkk: str = None,
     tactical_levels: dict = None,
     validation_report: dict = None,
+    validation_reports: Optional[List[dict]] = None,
 ) -> str:
     """
     Generates a standalone, responsive, mobile-friendly HTML report with 5 independent
@@ -4265,14 +4308,30 @@ def build_interactive_dashboard(
         else ""
     )
 
+    # Collect offline validation archive reports (zero Turso queries)
+    _archive_reports: List[dict] = []
+    if validation_reports:
+        for _r in validation_reports:
+            if isinstance(_r, dict) and isinstance(_r.get("results"), dict):
+                _archive_reports.append(_r)
+    if isinstance(validation_report, dict) and isinstance(validation_report.get("results"), dict):
+        if validation_report not in _archive_reports:
+            _archive_reports.append(validation_report)
+    _archive_reports.sort(key=_validation_report_sort_key, reverse=True)
+
     # Optional offline End-of-Series Validation note (loaded from --report-json, zero Turso queries)
     _es_val_html = ""
-    if isinstance(validation_report, dict) and isinstance(validation_report.get("results"), dict):
-        _vr = validation_report["results"]
-        _vr_ser = _esc_html(validation_report.get("series") or "ALL")
+    _es_primary_vr = validation_report
+    if _es_primary_vr is None and _archive_reports:
+        # Prefer latest live (non-fixture) report for Executive Summary note
+        _live_reps = [_r for _r in _archive_reports if not _is_fixture_report(_r)]
+        _es_primary_vr = _live_reps[0] if _live_reps else None
+    if isinstance(_es_primary_vr, dict) and isinstance(_es_primary_vr.get("results"), dict):
+        _vr = _es_primary_vr["results"]
+        _vr_ser = _esc_html(_es_primary_vr.get("series") or "ALL")
         _vr_n = int(_vr.get("n_sessions") or 0)
         _vr_dr = _vr.get("date_range") or []
-        _vr_date_txt = f"{_esc_html(_vr_dr[0])}..{_esc_html(_vr_dr[1])}" if len(_vr_dr) == 2 else _esc_html(validation_report.get("generated_at_bkk") or "n/a")
+        _vr_date_txt = f"{_esc_html(_vr_dr[0])}..{_esc_html(_vr_dr[1])}" if len(_vr_dr) == 2 else _esc_html(_es_primary_vr.get("generated_at_bkk") or "n/a")
         _vr_eff = _vr.get("effectiveness") or {}
         _vr_parts: List[str] = []
         for _k, _lbl in (("call_wall", "CW"), ("put_wall", "PW"), ("gamma_flip", "GF"), ("max_pain", "MP")):
@@ -4280,11 +4339,91 @@ def build_interactive_dashboard(
             if _info.get("reversal_rate_pct") is not None:
                 _vr_parts.append(f"{_lbl} rev <code>{_info['reversal_rate_pct']}%</code> (t={_info.get('touched', 0)})")
         _vr_detail = " · ".join(_vr_parts) if _vr_parts else "ไม่มีข้อมูล touch/reversal"
-        _vr_src = " [fixture]" if validation_report.get("source") == "fixture" else ""
+        _vr_src = " [fixture]" if _is_fixture_report(_es_primary_vr) else ""
         _es_val_html = (
             f'<div class="exec-val-note">📊 <strong>End-of-Series Validation ({_vr_ser}{_vr_src}, '
             f'n={_vr_n}, {_vr_date_txt}):</strong> {_vr_detail}</div>'
         )
+
+    # 6. Collapsible Series Validation Archive (strictly after Chart 5, collapsed by default)
+    validation_archive_html = ""
+    if _archive_reports:
+        _arch_rows: List[str] = []
+        _has_any_fixture = False
+        for _rep in _archive_reports:
+            _res = _rep.get("results") or {}
+            _ser = _esc_html(_rep.get("series") or "ALL")
+            _n = int(_res.get("n_sessions") or 0)
+            _dr = _res.get("date_range") or []
+            _dr_txt = f"{_esc_html(_dr[0])} → {_esc_html(_dr[1])}" if len(_dr) >= 2 else "n/a"
+            _roll_d = (_res.get("rollover_split") or {}).get("rollover")
+            _roll_txt = f"{int(_roll_d)}d" if _roll_d is not None else "n/a"
+            _gf_mp = (_res.get("correlations") or {}).get("gamma_flip vs max_pain") or {}
+            _gf_mp_r = f"{float(_gf_mp['pearson_r']):+.3f}" if _gf_mp.get("pearson_r") is not None else "n/a"
+            _gf_eff = (_res.get("effectiveness") or {}).get("gamma_flip") or {}
+            _gf_rev = f"{_gf_eff['reversal_rate_pct']}%" if _gf_eff.get("reversal_rate_pct") is not None else "n/a"
+            _gf_brk = f"{_gf_eff['breakout_rate_pct']}%" if _gf_eff.get("breakout_rate_pct") is not None else "n/a"
+            _gf_t = int(_gf_eff.get("touched") or 0)
+            _is_fix = _is_fixture_report(_rep)
+            if _is_fix:
+                _has_any_fixture = True
+                _badge = '<span class="arch-badge arch-badge-fix">Fixture / Synthetic</span>'
+            elif _n < 40:
+                _badge = '<span class="arch-badge arch-badge-warn">Low-n / Caution</span>'
+            else:
+                _badge = '<span class="arch-badge arch-badge-ok">Live · n≥40</span>'
+            _arch_rows.append(
+                f"<tr>"
+                f"<td><strong>{_ser}</strong></td>"
+                f"<td>{_n}</td>"
+                f"<td>{_dr_txt}</td>"
+                f"<td>{_roll_txt}</td>"
+                f"<td><code>{_gf_mp_r}</code></td>"
+                f"<td>{_gf_rev} / {_gf_brk} <span class=\"exec-muted\">(t={_gf_t})</span></td>"
+                f"<td>{_badge}</td>"
+                f"</tr>"
+            )
+        _latest_rep = _archive_reports[0]
+        _latest_ser = _esc_html(_latest_rep.get("series") or "ALL")
+        _latest_tag = " [Fixture]" if _is_fixture_report(_latest_rep) else ""
+        _fix_warn_txt = (
+            " · <strong>พบข้อมูล Fixture/Synthetic</strong> (ใช้ตรวจระบบเท่านั้น ไม่ใช่ผลสถิติตลาดจริง)"
+            if _has_any_fixture
+            else ""
+        )
+        validation_archive_html = f"""
+        <section class="archive-card" id="validation-archive-card">
+            <details class="archive-details" id="validation-archive">
+                <summary class="archive-summary">
+                    <span>6. Series Validation Archive</span>
+                    <span class="archive-summary-meta">{len(_archive_reports)} series · Latest: {_latest_ser}{_latest_tag}</span>
+                </summary>
+                <div class="archive-body">
+                    <div class="archive-table-wrap">
+                        <table class="archive-table">
+                            <thead>
+                                <tr>
+                                    <th>Series</th>
+                                    <th>n_sessions</th>
+                                    <th>Date Range</th>
+                                    <th>Rollover days</th>
+                                    <th>GF↔MP r</th>
+                                    <th>GF Rev / Brk</th>
+                                    <th>Confidence</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {"".join(_arch_rows)}
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="archive-note">
+                        <strong>หมายเหตุการตีความ:</strong> ค่าสหสัมพันธ์ (<code>GF↔MP r</code>) และอัตราการกลับตัว/เบรกเอาท์ (<code>GF Rev / Brk</code>)
+                        เป็นสถิติย้อนหลังของซีรีส์ที่ปิดไปแล้วเพื่อตรวจสอบความสอดคล้องของระดับราคา ไม่ใช่การรับประกันผลลัพธ์สำหรับซีรีส์ปัจจุบัน{_fix_warn_txt}
+                    </p>
+                </div>
+            </details>
+        </section>"""
 
     exec_summary_html = f"""
         <section class="exec-summary-card" id="exec-summary-card">
@@ -4707,6 +4846,106 @@ def build_interactive_dashboard(
             border-radius: 4px;
             font-size: 0.8rem;
         }}
+        .archive-card {{
+            background-color: #131D2D;
+            border: 1px solid #26354A;
+            border-radius: 12px;
+            margin-top: 8px;
+            margin-bottom: 24px;
+            overflow: hidden;
+        }}
+        .archive-details {{
+            width: 100%;
+        }}
+        .archive-summary {{
+            list-style: none;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            padding: 13px 18px;
+            font-size: 0.96rem;
+            font-weight: 700;
+            color: #CBD5E1;
+            background-color: #162235;
+        }}
+        .archive-summary::-webkit-details-marker {{ display: none; }}
+        .archive-summary::before {{
+            content: "▸ ";
+            color: #00E5FF;
+            margin-right: 4px;
+        }}
+        .archive-details[open] .archive-summary::before {{
+            content: "▾ ";
+        }}
+        .archive-summary-meta {{
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: #93C5FD;
+        }}
+        .archive-body {{
+            padding: 14px 18px 16px;
+            border-top: 1px solid #243349;
+        }}
+        .archive-table-wrap {{
+            overflow-x: auto;
+        }}
+        .archive-table {{
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.82rem;
+            color: #E2E8F0;
+        }}
+        .archive-table th, .archive-table td {{
+            padding: 8px 10px;
+            text-align: left;
+            border-bottom: 1px solid #223247;
+            white-space: nowrap;
+        }}
+        .archive-table th {{
+            color: #94A3B8;
+            font-size: 0.74rem;
+            text-transform: uppercase;
+            letter-spacing: 0.3px;
+            background-color: #0F1724;
+        }}
+        .archive-table code {{
+            background-color: #1B283C;
+            color: #7DD3FC;
+            padding: 1px 5px;
+            border-radius: 4px;
+        }}
+        .arch-badge {{
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 0.72rem;
+            font-weight: 700;
+            border: 1px solid #334155;
+        }}
+        .arch-badge-ok {{
+            background-color: #0B2E22;
+            color: #6EE7B7;
+            border-color: #059669;
+        }}
+        .arch-badge-warn {{
+            background-color: #3A250A;
+            color: #FCD34D;
+            border-color: #B45309;
+        }}
+        .arch-badge-fix {{
+            background-color: #3B1222;
+            color: #FDA4AF;
+            border-color: #BE123C;
+        }}
+        .archive-note {{
+            margin: 12px 0 0;
+            font-size: 0.79rem;
+            color: #94A3B8;
+            line-height: 1.5;
+        }}
         .chart-card {{
             background-color: #162030;
             border: 1px solid #26354A;
@@ -4782,6 +5021,7 @@ def build_interactive_dashboard(
         </header>
         {exec_summary_html}
         {cards_html}
+        {validation_archive_html}
     </main>
     {toggle_script}
 </body>
@@ -4822,8 +5062,10 @@ def run_premarket_radar(
     no_telegram: bool = False,
     test_mode: bool = False,
     report_json: Optional[str] = None,
+    reports_dir: Optional[str] = None,
 ):
     validation_report = _load_validation_report_json(report_json)
+    validation_reports = _load_validation_reports_dir(reports_dir)
     """Main execution pipeline."""
     start_time = datetime.datetime.now(BKK_TZ)
     print("=" * 75)
@@ -5769,6 +6011,7 @@ def run_premarket_radar(
         generated_at_bkk=datetime.datetime.now(BKK_TZ).strftime("%H:%M"),
         tactical_levels=tactical_levels,
         validation_report=validation_report,
+        validation_reports=validation_reports,
     )
     print(f"[CHART] Interactive Plotly report generated: {html_file}")
 
@@ -5908,6 +6151,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-telegram", action="store_true", help="Skip sending Telegram notification")
     parser.add_argument("--test", action="store_true", help="Run in test mode with sample SET50 quant data")
     parser.add_argument("--report-json", help="Optional offline end-of-series validation JSON artifact to display in Executive Summary (zero DB queries)")
+    parser.add_argument("--reports-dir", help="Optional directory containing *_validation.json archive reports (zero DB queries)")
     args = parser.parse_args()
 
     run_premarket_radar(
@@ -5915,4 +6159,5 @@ if __name__ == "__main__":
         no_telegram=args.no_telegram,
         test_mode=args.test,
         report_json=args.report_json,
+        reports_dir=args.reports_dir,
     )

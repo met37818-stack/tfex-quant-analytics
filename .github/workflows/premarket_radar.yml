@@ -45,10 +45,14 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           INPUT_FORCE_RUN: ${{ github.event.inputs.force_run }}
         run: |
+          EXTRA_ARGS=""
+          if [ -d "research/reports" ] && ls research/reports/*_validation.json >/dev/null 2>&1; then
+            EXTRA_ARGS="--reports-dir research/reports"
+          fi
           if [ "$INPUT_FORCE_RUN" = "true" ]; then
-            python pre_market_radar.py --force
+            python pre_market_radar.py --force $EXTRA_ARGS
           else
-            python pre_market_radar.py
+            python pre_market_radar.py $EXTRA_ARGS
           fi
 
       - name: Check if public directory exists
